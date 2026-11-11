@@ -8,6 +8,7 @@ import type { TaskService } from '../tasks/service.js';
 import { effectiveCapabilityState } from '../connection-status.js';
 
 interface RestDeps {
+  domains?: import('../domains/application.js').DomainApplication;
   services: InvokeServices;
   invokeOpts: InvokeOptions;
   tasks?: TaskService;
@@ -33,6 +34,19 @@ export async function registerRestRoutes(app: FastifyInstance, deps: RestDeps) {
   }, async (request, reply) => {
     const token = extractToken(request.headers['authorization']);
     if (!token) return reply.status(401).send({ error: 'Missing Authorization header' });
+
+    const connection = deps.services.connections.get(request.body.connection_id);
+    if (connection && deps.domains?.service.isConnector(connection.connector_id)) {
+      const auth = authenticateClient(token, deps.services.auth, deps.invokeOpts.hashToken);
+      if (!auth.ok) return reply.status(401).send({ error: auth.error });
+      try {
+        const ticket = await deps.domains.call(auth.client.id, { action: 'invoke', connection_id: connection.id, connector_id: connection.connector_id, operation: request.body.capability_id, input: request.body.input ?? {}, no_cache: request.body.no_cache ?? false });
+        return reply.status(202).send(ticket);
+      } catch (error) {
+        const e = error as { status?: number; code?: string };
+        return reply.status(e.status ?? 500).send({ error: { code: e.code ?? 'INTERNAL_ERROR' } });
+      }
+    }
 
     // Prefer is negotiated only after current authentication and grant checks.
     // A timeout on the synchronous path never causes a second submission.

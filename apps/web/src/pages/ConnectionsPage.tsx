@@ -103,7 +103,7 @@ function ConnectionCard({
 }
 
 function AddConnectionForm({ onDone, onCancel }: { onDone: (connection: Connection) => void; onCancel: () => void }) {
-  const [connectorId, setConnectorId] = useState('bilibili')
+  const [connectorId, setConnectorId] = useState('')
   const [step, setStep] = useState(1)
   const [scope, setScope] = useState<'personal' | 'organization'>('personal')
   const [confirmed, setConfirmed] = useState(false)
@@ -181,7 +181,7 @@ function AddConnectionForm({ onDone, onCancel }: { onDone: (connection: Connecti
           value={label}
           disabled={create.isPending}
           onChange={(e) => setLabel(e.target.value)}
-          placeholder="例如：A中转站-主号"
+          placeholder="例如：我的主账户"
         />
       </label>
       <SchemaFields fields={fields} values={config} onChange={setConfig} disabled={create.isPending} />

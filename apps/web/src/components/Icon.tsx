@@ -2,13 +2,13 @@ import {
   ArrowLeft, ArrowRight, Bell, Blocks, BookOpen, Check, CircleDashed, CircleHelp,
   CircleOff, Clock3, Copy, ExternalLink, Eye, FileCheck2, GitCompareArrows,
   KeyRound, LayoutDashboard, Link2, ListTodo, LogIn, LogOut, Menu, Minus, Monitor, Moon,
-  Pause, Pencil, Play, Plug, Plus, RefreshCw, Save, ScrollText, Settings,
+  Rss, Pause, Pencil, Play, Plug, Plus, RefreshCw, Save, ScrollText, Settings,
   ShieldCheck, Sun, Trash2, TriangleAlert, UserRound, UsersRound, Wrench, X,
 } from 'lucide-react'
 import './Icon.css'
 
 const icons = {
-  overview: LayoutDashboard, tasks: ListTodo, connections: Plug,
+  subscriptions: Rss, overview: LayoutDashboard, tasks: ListTodo, connections: Plug,
   extensions: Blocks, monitors: Bell, proposals: FileCheck2, clients: UsersRound,
   'mcp-tools': Wrench, audit: ScrollText, security: ShieldCheck,
   add: Plus, back: ArrowLeft, forward: ArrowRight, edit: Pencil, trash: Trash2,

@@ -73,6 +73,18 @@ export async function discoverEncryptedRecords(db: VaultDatabase): Promise<Encry
   await json('monitor_runtime', 'monitor_id', 'config', (id) => vaultContext.monitor(id, 'config'));
   await json('monitor_runtime', 'monitor_id', 'state', (id) => vaultContext.monitor(id, 'state'));
 
+  await json('og_resources', 'id', 'data', id => ['domain', id, 'data']);
+  await json('og_operations', 'id', 'input', id => ['domain', id, 'data']);
+  await json('og_operations', 'id', 'result', id => ['domain', id, 'data']);
+  if(tables.has('og_business_events')){
+    for(const row of await db.rawQuery('SELECT cursor,data FROM og_business_events') as Array<{cursor:number;data:string}>){
+      const end=row.data.lastIndexOf('\n'),key=row.data.slice(end+1);
+      if(end<0||!key)throw new Error('Malformed business event ciphertext');
+      records.push({table:'og_business_events',column:'data',context:['domain',key,'data'],encoding:'json',...blobCell(row.data.slice(0,end)),
+        write:blob=>({sql:'UPDATE og_business_events SET data=? WHERE cursor=?',params:[JSON.stringify(blob)+'\n'+key,row.cursor],expectChanges:1})});
+    }
+  }
+
   const checks = tables.has('og_vault_meta') ? await db.rawQuery("SELECT value FROM og_vault_meta WHERE key='key_check'") as Array<{ value: string }> : [];
   const existingCheck = checks[0];
   records.push({ table: 'og_vault_meta', column: 'value', context: vaultContext.keyCheck(), encoding: 'json',

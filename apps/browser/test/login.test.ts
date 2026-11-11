@@ -101,7 +101,7 @@ describe('detectAuthFailure', () => {
 
   it('makes execCapability return an error instead of data', async () => {
     const ctx = fakeContext(fakePage({ url: 'https://passport.bilibili.com/login' }))
-    const result = await execCapability(ctx, 'account.profile', {}, 30_000)
+    const result = await execCapability(ctx, 'account.profile', {}, 30_000, undefined, 'bilibili')
     expect(result.status).toBe('error')
     expect(result.data).toBeUndefined()
     expect(result.error?.code).toBe('LOGIN_REQUIRED')
@@ -119,7 +119,7 @@ describe('detectAuthFailure', () => {
         return page
       },
     } as unknown as BrowserContext
-    const result = await execCapability(ctx, 'account.profile', {}, 30_000)
+    const result = await execCapability(ctx, 'account.profile', {}, 30_000, undefined, 'bilibili')
     expect(opened).toBe(1)
     expect(result.error?.code).toBe('LOGIN_REQUIRED')
   })

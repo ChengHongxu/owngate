@@ -28,6 +28,7 @@ export interface FakeCookie {
 }
 
 export class FakePage {
+  isClosed() { return false }
   gotoCalls: string[] = []
   current = 'about:blank'
   /** Visible text, for detectAuthFailure's risk-control check. */

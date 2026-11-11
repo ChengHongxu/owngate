@@ -33,6 +33,7 @@ export interface CompiledConnector {
   capabilities: Record<string, Capability>;
   views?: ComparisonView[];
   verification?: VerificationPlan;
+  subscription?: { version: 1; capability: string; format: 'social-feed-v1' };
   login?: LoginConfig;
   // Manifest blocks preserved for runtime use (dispatcher, registry)
   config?: Record<string, unknown>;
@@ -105,6 +106,7 @@ interface ManifestRaw {
   capabilities: CapabilityDef[];
   views?: unknown;
   verification?: unknown;
+  subscription?: CompiledConnector['subscription'];
   login?: LoginConfig;
 }
 
@@ -643,9 +645,21 @@ function validateManifest(raw: unknown): ManifestRaw {
     capabilities.push(capDef);
   }
 
+  let subscription: CompiledConnector['subscription'];
+  if (root['subscription'] !== undefined) {
+    const declaration = asObject(root['subscription'], 'manifest.subscription');
+    const capability = capabilities.find(c => c.id === declaration['capability']);
+    if (Object.keys(declaration).some(k => !['version', 'capability', 'format'].includes(k)) ||
+        declaration['version'] !== 1 || declaration['format'] !== 'social-feed-v1' ||
+        !capability || capability.kind !== 'query' || capability.effect !== 'read')
+      throw new Error('manifest.subscription: expected version 1, social-feed-v1 and an existing read query');
+    subscription = { version: 1, format: 'social-feed-v1', capability: capability.id };
+  }
+
   const login = root['login'] !== undefined ? parseLogin(root['login'], root['qr_selector']) : undefined;
 
   return {
+    ...(subscription ? { subscription } : {}),
     connector,
     version,
     title,
@@ -692,6 +706,7 @@ export function loadManifest(yamlString: string): CompiledConnector {
   const verification = compileVerification(manifest.verification, capabilities);
 
   return {
+    ...(manifest.subscription ? { subscription: manifest.subscription } : {}),
     id: manifest.connector,
     version: manifest.version,
     title: manifest.title,

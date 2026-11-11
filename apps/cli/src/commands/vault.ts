@@ -150,7 +150,8 @@ async function resetStatements(db: DbClient, profiles: ProfilePlan): Promise<{ s
   const tables = new Set((await db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'") as Array<{ name: string }>).map((row) => row.name))
   const counts: Record<string, number> = {}
   const removedTables = ['credentials', 'results_cache', 'totp_secrets', 'login_sessions', 'monitor_runtime', 'monitors',
-    'notification_channels', 'approvals', 'og_action_approvals']
+    'notification_channels', 'approvals', 'og_action_approvals',
+    'og_subscription_grants', 'og_subscription_delegations', 'og_feed_issuers', 'og_domain_cooldowns', 'og_feed_tokens', 'og_business_events', 'og_diagnostics', 'og_attempts', 'og_resource_locks', 'og_operations', 'og_resources']
   for (const table of [...removedTables, 'tasks', 'action_proposals', 'connections']) {
     const [row] = tables.has(table) ? await db.rawQuery(`SELECT COUNT(*) AS count FROM ${table}`) as Array<{ count: number }> : []
     counts[table] = row?.count ?? 0

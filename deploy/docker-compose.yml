@@ -30,6 +30,7 @@ services:
       # PORT 只配置宿主机映射；容器内始终监听 3000。
       PORT: "3000"
       NODE_ENV: production
+      OWNGATE_REQUIRE_MFA: "${OWNGATE_REQUIRE_MFA:-true}"
       # 从 Docker secret 读取主密钥，覆盖 .env 中的占位
       MASTER_KEY_HEX_FILE: /run/secrets/master_key
       # server ↔ browser RPC 的 HMAC 密钥，与 browser 服务共用同一个 secret

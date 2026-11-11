@@ -9,7 +9,7 @@ import type { Capability } from '@owngate/core'
 
 interface DisplayOptions { json?: boolean; verbose?: boolean }
 
-async function loadCapabilities(connection: GrantedConnection): Promise<Capability[]> {
+export async function loadCapabilities(connection: GrantedConnection): Promise<Capability[]> {
   const data = await apiCall(`/api/connections/${encodeURIComponent(connection.id)}/capabilities`)
   const capabilities = typeof data === 'object' && data !== null && !Array.isArray(data)
     ? (data as Record<string, unknown>)['capabilities'] : undefined
@@ -91,9 +91,10 @@ function showCapability(connection: GrantedConnection, selector: string | undefi
     }
     console.log(`\n${table.toString()}`)
   }
-  const example = ['owngate', capability.kind === 'action' ? 'action propose' : 'query', ...(selector ? [shellQuote(selector)] : []), shellQuote(capability.id)]
-  if (capability.kind === 'action' && !selector) example.splice(2, 0, shellQuote(`id:${connection.id}`))
+  const example = ['owngate', capability.execution?.mode === 'durable' ? 'call' : capability.kind === 'action' ? 'action propose' : 'query', ...(selector ? [shellQuote(selector)] : capability.execution?.mode === 'durable' ? [shellQuote(`id:${connection.id}`)] : []), shellQuote(capability.id)]
+  if (capability.kind === 'action' && !selector && capability.execution?.mode !== 'durable') example.splice(2, 0, shellQuote(`id:${connection.id}`))
   const input = Object.fromEntries([...required].filter((name): name is string => typeof name === 'string').map((name) => [name, exampleValue(object(properties[name]))]))
+  if (capability.execution?.mode === 'durable' && capability.effect !== 'read') example.push('--key', 'request-001')
   if (Object.keys(input).length > 0) example.push('--input', shellQuote(JSON.stringify(input)))
   console.log(`\n示例：${example.join(' ')}`)
 }

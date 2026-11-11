@@ -261,3 +261,29 @@ describe('trusted ADAPTER read paths', () => {
     expect(loadManifest(source(['/api/*'])).capabilityDefs?.['balance.get']?.request.readonly_paths).toEqual(['/api/*']);
   });
 });
+
+describe('subscription declaration', () => {
+  const manifest = `
+connector: sample
+version: 1.0.0
+title: Sample
+access: browser
+capabilities:
+- id: stream.read
+  title: Stream
+  kind: query
+  effect: read
+  request: { method: GET, path: /stream }
+subscription:
+  version: 1
+  capability: stream.read
+  format: social-feed-v1
+`;
+  it('preserves an opt-in declaration and rejects unversioned formats and nonexistent capabilities', () => {
+    expect(loadManifest(manifest).subscription).toEqual({ version: 1, capability: 'stream.read', format: 'social-feed-v1' });
+    expect(() => loadManifest(manifest.replace('version: 1\n', 'version: 2\n'))).toThrow('manifest.subscription');
+    expect(() => loadManifest(manifest.replace('capability: stream.read', 'capability: missing'))).toThrow('manifest.subscription');
+    expect(() => loadManifest(manifest.replace('format: social-feed-v1', 'format: arbitrary'))).toThrow('manifest.subscription');
+    expect(() => loadManifest(manifest.replace('effect: read', 'effect: external_send'))).toThrow('manifest.subscription');
+  });
+});

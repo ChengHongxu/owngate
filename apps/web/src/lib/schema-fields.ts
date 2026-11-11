@@ -8,6 +8,7 @@ export interface FieldSchema {
   secret?: boolean
   default?: unknown
   enum?: unknown[]
+  'x-enum-labels'?: Record<string, string>
   required?: boolean
   format?: string
   minimum?: number

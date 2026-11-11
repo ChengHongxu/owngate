@@ -79,6 +79,7 @@ capabilities:
         enum:
         - following
         - recommended
+        x-enum-labels: { following: 关注流, recommended: 推荐流 }
         title: 信息流来源
         type: string
         default: recommended
@@ -242,3 +243,8 @@ capabilities:
     method: POST
     path: /proposal-only/post
   output: {}
+
+subscription:
+  version: 1
+  capability: feed.list
+  format: social-feed-v1

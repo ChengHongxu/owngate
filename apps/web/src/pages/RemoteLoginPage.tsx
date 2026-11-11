@@ -5,6 +5,7 @@ import { api, openScreenSocket } from '../lib/api'
 import { describeAuthError } from '../lib/http'
 import { isTerminalPhase, nextScreenPhase, screenPhaseAfterClose, screenPoint, SCREEN_POLL_INTERVAL_MS, type ScreenPhase } from '../lib/screen'
 import { HelpTip } from '../components/HelpTip'
+import { PageDialog } from '../components/PageDialog'
 import { invalidateConnectionStatus } from '../lib/connection-status'
 
 type Frame =
@@ -22,6 +23,10 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
   const qc = useQueryClient()
   const [phase, setPhase] = useState<ScreenPhase>('idle')
   const [message, setMessage] = useState('')
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
+  const [pageHealth, setPageHealth] = useState<string>('尚未检查')
+  const [inputError, setInputError] = useState<{ code?: string; message: string } | null>(null)
+  const [pageStatus, setPageStatus] = useState<{ origin: string; closed: boolean; pages: number } | null>(null)
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
@@ -43,6 +48,21 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
   }
 
   useEffect(() => () => { attemptRef.current++; closeSocket() }, [])
+
+  useEffect(() => {
+    if (pageHealth !== '检查中…') return
+    const timer = window.setTimeout(() => setPageHealth('诊断请求超时：未收到浏览器服务的结果。请重试；这不代表网页本身没有响应。'), 7_000)
+    return () => window.clearTimeout(timer)
+  }, [pageHealth])
+
+  function checkPageHealth() {
+    if (wsRef.current?.readyState !== WebSocket.OPEN) {
+      setPageHealth('画面连接已断开，请重新打开远程登录。')
+      return
+    }
+    setPageHealth('检查中…')
+    wsRef.current.send(JSON.stringify({ type: 'diagnose' }))
+  }
 
   // 画面打开后轮询登录状态
   useEffect(() => {
@@ -78,6 +98,9 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
     closeSocket()
     setPhase('connecting')
     setMessage('')
+    setInputError(null)
+    setPageStatus(null)
+    setPageHealth('尚未检查')
     setQrImage(null)
     try {
       const { ws_path } = await api.openScreen(id)
@@ -109,10 +132,12 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
       ws.onmessage = (ev) => {
         if (!isCurrentSocket()) return
         try {
-          const msg = JSON.parse(ev.data as string) as Frame | { type: 'input_error'; message: string }
+          const msg = JSON.parse(ev.data as string) as { type: 'page_health'; state: string; ready?: string } | Frame | { type: 'input_error'; code?: string; message: string } | { type: 'page_status'; origin: string; closed: boolean; pages: number }
           if (msg.type === 'frame') drawFrame(msg, attempt, ws)
           else if (msg.type === 'qr') setQrImage(msg.data ? `data:image/png;base64,${msg.data}` : null)
-          else if (msg.type === 'input_error') setMessage(msg.message)
+          else if (msg.type === 'input_error') setInputError(msg)
+          else if (msg.type === 'page_status') setPageStatus(msg)
+          else if (msg.type === 'page_health') setPageHealth(msg.state === 'responsive' ? `页面响应正常（${msg.ready}）` : msg.state === 'unresponsive' ? '页面未响应：3 秒内无法读取页面状态。画面通道连接不代表网页正常。请结束后重新打开远程登录；刷新可能同样无响应。' : '页面无法访问，可能正在跳转或已关闭')
         } catch { /* Ignore malformed frames without interrupting login. */ }
       }
     } catch (e) {
@@ -192,7 +217,10 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
           <div className="help-heading"><h1>远程登录</h1><HelpTip label="远程登录说明">登录页由连接器配置指定，在服务器上的独立浏览器中打开。使用下方画面扫码或输入账号，二维码会单独放大显示。登录成功后自动关闭画面并保存登录态。</HelpTip></div>
           <p className="muted small">连接 {id}</p>
         </div>
-        {phase === 'live' && <button className="danger" onClick={() => void stop()}>结束</button>}
+        <div className="card-actions">
+          {phase !== 'idle' && <button onClick={() => setDiagnosticsOpen(true)}>诊断</button>}
+          {phase === 'live' && <button className="danger" onClick={() => void stop()}>结束</button>}
+        </div>
       </div>
 
       {phase === 'idle' && (
@@ -206,8 +234,9 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
 
       {phase === 'connecting' && <p className="muted">正在启动浏览器…</p>}
       {phase === 'checking' && <p className="muted">正在确认登录结果…</p>}
-      {phase === 'live' && <p className="muted small">等待登录完成…</p>}
-      {phase === 'live' && message && <p className="muted small" role="status">{message}</p>}
+      {phase === 'live' && <p className={`small ${inputError ? 'error-text' : 'muted'}`} role={inputError ? 'alert' : 'status'}>
+        {inputError ? <><code>{inputError.code ?? 'SCREEN_INPUT_FAILED'}</code> · 操作失败 <button className="link" onClick={() => setDiagnosticsOpen(true)}>查看诊断</button></> : '等待登录完成…'}
+      </p>}
 
       {phase === 'success' && (
         <div className="card">
@@ -249,6 +278,21 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
         </div>
       )}
 
+      {diagnosticsOpen && <PageDialog title="远程登录诊断" onClose={() => setDiagnosticsOpen(false)}>
+        {inputError && <div className="error-text"><code>{inputError.code}</code><p>{inputError.message}</p></div>}
+        <div><button disabled={phase !== 'live' || pageHealth === '检查中…'} onClick={checkPageHealth}>检查页面响应</button><p className="small" role="status">{pageHealth}</p></div>
+        <dl className="small">
+          <dt>连接 ID</dt><dd>{id}</dd>
+          <dt>画面连接</dt><dd>{phase === 'live' ? '已连接' : '未连接'}</dd>
+          <dt>登录状态详情</dt><dd>{message || '暂无'}</dd>
+          <dt>当前页面</dt><dd>{pageStatus?.origin ?? '等待页面信息'}</dd>
+          <dt>页面状态</dt><dd>{pageStatus ? (pageStatus.closed ? '已关闭' : '页面打开') : '未知'}</dd>
+          <dt>窗口数量</dt><dd>{pageStatus?.pages ?? '未知'}</dd>
+        </dl>
+        {pageStatus?.origin === 'about:blank' && <p className="small muted">页面尚未导航到网站，或跳转未完成。</p>}
+        {pageStatus && pageStatus.pages > 1 && <p className="small muted">站点打开了其他窗口，当前画面可能没有跟随登录窗口。请结束后重新打开；若重复出现，请反馈此诊断。</p>}
+        <p className="small muted">进一步排查时查看浏览器服务日志中的 remote login input failed，按连接 ID 对照错误码。</p>
+      </PageDialog>}
       <div className={phase === 'live' ? 'screen-layout' : 'screen-layout hidden'}>
         <div>
           <canvas ref={canvasRef} className="screen-canvas" tabIndex={0} aria-label="远程登录页面，点击后可使用键盘输入"

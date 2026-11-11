@@ -8,7 +8,7 @@ import type { DbClient, RawStatement } from '@owngate/db';
 import { vaultContext, type Vault } from '@owngate/vault';
 import { buildOtpauthUrl, generateTotpSecret, verifyTotpCode } from './totp.js';
 
-export interface AuthDeps { db: DbClient; vault: Vault; rpID: string; rpName: string; origin: string }
+export interface AuthDeps { db: DbClient; vault: Vault; rpID: string; rpName: string; origin: string; requireMfa?: boolean }
 export class AuthFlowError extends Error {
   constructor(readonly code: string, message: string, readonly statusCode = 403) { super(message); this.name = 'AuthFlowError'; }
 }
@@ -34,6 +34,7 @@ export class AuthService {
   private readonly rpID: string;
   private readonly rpName: string;
   readonly origin: string;
+  readonly requireMfa: boolean;
   private readonly stepUps = new Map<string, Proof & { method: MfaMethod }>();
   private readonly setupProofs = new Map<string, Proof>();
   private readonly registrationChallenges = new Map<string, Challenge>();
@@ -43,6 +44,7 @@ export class AuthService {
   private readonly securityLocks = new Map<string, Promise<void>>();
 
   constructor(deps: AuthDeps) {
+    this.requireMfa = deps.requireMfa ?? true;
     this.db = deps.db; this.vault = deps.vault; this.rpID = deps.rpID; this.rpName = deps.rpName; this.origin = deps.origin;
     void this.db.deleteExpiredLoginSessions(new Date().toISOString()).catch(() => {});
   }
@@ -113,7 +115,7 @@ export class AuthService {
     const proof = this.setupProofs.get(sessionId) ?? this.stepUps.get(sessionId);
     return { sql: `UPDATE login_sessions SET expires_at=expires_at WHERE id=? AND user_id=?
         AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND ?>strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
-      params: [sessionId, userId, new Date(authorizedUntil ?? proof?.expiresAt ?? 0).toISOString()], expectChanges: 1 };
+      params: [sessionId, userId, new Date(authorizedUntil ?? (this.requireMfa ? proof?.expiresAt ?? 0 : Date.now() + FLOW_TTL_MS)).toISOString()], expectChanges: 1 };
   }
   private accountStateFence(state: Awaited<ReturnType<AuthService['securityState']>>): RawStatement {
     // A second worker/CLI may change security state while Argon2 is running.
@@ -146,7 +148,7 @@ export class AuthService {
     if (!user) { await argon2.hash(password).catch(() => {}); throw new AuthFlowError('INVALID_CREDENTIALS', '用户名或密码不正确。', 401); }
     return this.locked(user.id, async () => {
       if ((await this.db.getAdminById(user.id))?.username !== username || !await this.verifyUserPassword(user.id, password)) throw new AuthFlowError('INVALID_CREDENTIALS', '用户名或密码不正确。', 401);
-      if (await this.isTotpEnabled(user.id)) {
+      if (this.requireMfa && await this.isTotpEnabled(user.id)) {
         if (!totp) throw new AuthFlowError('TOTP_REQUIRED', '此账号需要 TOTP 验证码或已注册的 Passkey。', 401);
         if (!await this.verifyTotp(user.id, totp)) throw new AuthFlowError('TOTP_INVALID', '验证码不正确或已过期。', 401);
       }
@@ -186,7 +188,7 @@ export class AuthService {
       if (!await argon2.verify(state.user.password_hash, currentPassword).catch(() => false)) throw new AuthFlowError('INVALID_CURRENT_PASSWORD', '当前密码不正确。');
       // Password-only authorization is scoped to this call. It cannot become
       // a setup/step-up proof for issuing tokens or changing platform access.
-      const hasMfa = state.passkeys.length > 0 || state.user.totp_enabled;
+      const hasMfa = this.requireMfa && (state.passkeys.length > 0 || state.user.totp_enabled);
       if (hasMfa) await this.requireCredentialManagement(userId, sessionId);
       await this.boundSession(userId, sessionId);
       if ((await this.securityState(userId)).revision !== state.revision) throw new AuthFlowError('ACCOUNT_CHANGED', '账户验证信息已变化，请重新验证后再试。', 409);
@@ -241,7 +243,9 @@ export class AuthService {
     });
   }
   async requireCredentialManagement(userId: string, sessionId: string): Promise<void> {
-    await this.boundSession(userId, sessionId); const state = await this.securityState(userId);
+    await this.boundSession(userId, sessionId);
+    if (!this.requireMfa) return;
+    const state = await this.securityState(userId);
     if (state.passkeys.length || state.user.totp_enabled) {
       if (await this.stepUpMethod(sessionId) !== (state.passkeys.length ? 'passkey' : 'totp')) throw new AuthFlowError('STEP_UP_REQUIRED', state.passkeys.length ? '请重新使用 Passkey 验证身份。' : '请重新输入密码及 TOTP 验证码。');
     } else {
@@ -257,7 +261,12 @@ export class AuthService {
     this.setupProofs.delete(sessionId);
     this.stepUps.set(sessionId, { userId: session.userId, revision: state.revision, expiresAt: Date.now() + STEP_UP_TTL_MS, method });
   }
-  async hasStepUp(sessionId: string): Promise<boolean> { return await this.stepUpMethod(sessionId) !== null; }
+  async hasStepUp(sessionId: string): Promise<boolean> {
+    // Disabling enforcement never grants access without a valid login session,
+    // nor fabricates a proof for operations requiring an actual MFA method.
+    if (!this.requireMfa) return await this.getSession(sessionId) !== null;
+    return await this.stepUpMethod(sessionId) !== null;
+  }
   async stepUpMethod(sessionId: string): Promise<MfaMethod | null> {
     const proof = this.stepUps.get(sessionId);
     if (!proof || proof.expiresAt <= Date.now()) { this.stepUps.delete(sessionId); return null; }

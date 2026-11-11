@@ -152,6 +152,18 @@ describe('guarded connection observations', () => {
     expect(f.connection.capability_states[FIRST]?.status).toBe('unverified');
   });
 
+  it('a cookie-only login probe prevents a delayed auth failure from restoring an auth block', async () => {
+    const f = await fixture({ [FIRST]: { status: 'needs_auth' } });
+    const old = f.context(FIRST, false, 1);
+    const scheduler = new ProbeScheduler({ db: f.db, connectionMap: new Map([[f.connection.id, f.connection]]),
+      probe: async () => ({ status: 'supported' }), resolveTarget: () => ({ capabilities: [FIRST, SECOND] }),
+      nextSequence: () => 2, onObserved: (id, capId, sequence, ids) => f.verifier.noteProbe(id, capId, sequence, ids), audit: () => undefined });
+    await scheduler.runOnce(f.connection.id);
+    await f.verifier.observe(f.result(FIRST, 'AUTH_EXPIRED'), old);
+    expect(f.connection.capability_states[FIRST]?.status).toBe('unverified');
+    expect(f.connection.capability_states).not.toHaveProperty('undefined');
+  });
+
   it('does not clear a more recent capability auth failure with an older account auth success', async () => {
     const f = await fixture();
     await f.verifier.observe(f.result(FIRST, 'AUTH_REJECTED'), f.context(FIRST, false, 3));

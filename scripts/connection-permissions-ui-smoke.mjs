@@ -1,0 +1,118 @@
+#!/usr/bin/env node
+// Real Chromium + HTTP + SQLite. Local authorization data only; no upstream calls.
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+const root = resolve(import.meta.dirname, '..');
+const out = join(root, 'out/ui/domains/client-grants');
+const temp = await mkdtemp(join(tmpdir(), 'owngate-grants-ui-'));
+await mkdir(out, { recursive: true });
+Object.assign(process.env, { NODE_ENV: 'test', VITEST: '1', DEV_SKIP_AUTH: '0', LOG_LEVEL: 'silent', MASTER_KEY_HEX: randomBytes(32).toString('hex'), WEB_ROOT: join(root, 'apps/web/dist'), HTTP_RUNTIME_URL: '', HTTP_BROKER_ORIGIN: '', OWNGATE_DOMAIN_CONNECTORS_DIR: '' });
+let server, browser;
+const errors = [], checks = [];
+try {
+  const { buildServer } = await import('../apps/server/dist/main.js');
+  const { totpAt } = await import('../apps/server/dist/auth/totp.js');
+  server = await buildServer({ dbPath: join(temp, 'test.db'), connectorsDir: join(root, 'connectors') });
+  const origin = await server.app.listen({ host: '127.0.0.1', port: 0 });
+  const { chromium } = createRequire(join(root, 'apps/browser/package.json'))('playwright');
+  browser = await chromium.launch({ headless: true, chromiumSandbox: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(error.message));
+  const post = async (path, data) => {
+    const response = await context.request.post(origin + path, { data, headers: { origin } });
+    assert(response.ok(), `${path}: ${response.status()} ${await response.text()}`);
+    return response.json();
+  };
+  const password = randomBytes(20).toString('hex');
+  await post('/auth/bootstrap', { username: 'grants-ui', password });
+  await post('/auth/mfa/setup', { password });
+  const { secretBase32 } = await post('/auth/totp/enroll', {});
+  const code = () => totpAt(secretBase32, Math.floor(Date.now() / 1000));
+  await post('/auth/totp/confirm', { code: code() });
+  await post('/auth/step-up/totp', { code: code(), password });
+  const client = await post('/admin/clients', { label: '权限验收' });
+  const connections = {};
+  for (const id of ['newapi', 'bilibili', 'zhihu', 'chatgpt']) {
+    connections[id] = await post('/admin/connections', { connector_id: id, label: id === 'newapi' ? 'AFF' : id, config: id === 'newapi' ? { base_url: 'https://example.invalid', user_id: '1' } : {} });
+  }
+  const visibility = { pii: true, financial: false, content: true };
+  await post('/admin/grants', { client_id: client.id, connection_id: connections.bilibili.id, capabilities: ['*', 'gateway.events', 'gateway.subscribe'], visibility });
+  await post('/admin/grants', { client_id: client.id, connection_id: connections.chatgpt.id, capabilities: ['send', 'gateway.history'], visibility });
+  const edit = async id => {
+    await page.goto(`${origin}/clients?connection_id=${connections[id].id}`);
+    const card = page.locator(`[data-grant-connection-id="${connections[id].id}"]`);
+    await card.getByRole('button', { name: /保存授权|编辑授权|添加授权/ }).waitFor();
+    if (!(await card.getByRole('button', { name: '保存授权', exact: true }).count())) await card.getByRole('button', { name: /编辑授权|添加授权/ }).click();
+    await card.getByRole('button', { name: '保存授权', exact: true }).waitFor();
+    return card;
+  };
+  const readGrant = async id => {
+    const { grants } = await context.request.get(origin + '/admin/grants').then(r => r.json());
+    return grants.find(g => g.client_id === client.id && g.connection_id === connections[id].id);
+  };
+  let card = await edit('bilibili');
+  assert(await card.getByRole('checkbox', { name: '读取任务事件', exact: true }).isChecked());
+  assert(await card.getByRole('checkbox', { name: '个人信息', exact: true }).isChecked());
+  assert.equal(await card.getByRole('checkbox', { name: '财务数据', exact: true }).count(), 0);
+  assert(await card.getByRole('button', { name: '保存授权', exact: true }).isDisabled());
+  assert.equal(await card.getByText('附加权限', { exact: true }).count(), 0);
+  await card.getByRole('button', { name: '读取任务事件说明', exact: true }).click();
+  await page.getByRole('tooltip').getByText(/不包含网站通知/).waitFor();
+  await page.keyboard.press('Escape');
+  await card.getByRole('checkbox', { name: '管理任务与恢复', exact: true }).check();
+  await card.screenshot({ path: join(out, '01-bilibili-desktop.png') });
+  await card.getByRole('button', { name: '保存授权', exact: true }).click();
+  await card.getByText('权限已保存', { exact: true }).waitFor();
+  const grant = await readGrant('bilibili');
+  assert.deepEqual(new Set(grant.capabilities), new Set(['*', 'gateway.events', 'gateway.subscribe', 'gateway.manage']));
+  assert.deepEqual(grant.visibility, visibility);
+  checks.push('Editing local rights preserves wildcard query grants and saved field visibility');
+  card = await edit('chatgpt');
+  assert(await card.getByRole('checkbox', { name: '发送消息', exact: true }).isChecked());
+  assert(await card.getByRole('checkbox', { name: '读取会话历史', exact: true }).isChecked());
+  assert.equal(await card.getByRole('checkbox', { name: '创建 RSS/Atom 订阅', exact: true }).count(), 0);
+  await card.getByRole('checkbox', { name: '读取任务事件', exact: true }).check();
+  await card.screenshot({ path: join(out, '02-chatgpt-desktop.png') });
+  await card.getByRole('button', { name: '保存授权', exact: true }).click();
+  await card.getByText('权限已保存', { exact: true }).waitFor();
+  assert.deepEqual(new Set((await readGrant('chatgpt')).capabilities), new Set(['send', 'gateway.history', 'gateway.events']));
+  checks.push('Durable action stays explicitly authorized while local rights change');
+  card = await edit('newapi');
+  assert.equal(await card.getByText('后台执行与数据访问', { exact: true }).count(), 0);
+  await card.getByRole('button', { name: '全选查询', exact: true }).click();
+  await card.getByRole('checkbox', { name: '个人信息', exact: true }).check();
+  await card.getByRole('button', { name: '保存授权', exact: true }).click();
+  await card.getByText('权限已保存', { exact: true }).waitFor();
+  assert((await readGrant('newapi')).capabilities.length > 0);
+  assert(!(await readGrant('newapi')).capabilities.some(id => id.startsWith('gateway.')));
+  checks.push('Immediate queries use the same form without irrelevant local rights');
+  card = await edit('zhihu');
+  assert.equal(await card.getByRole('checkbox', { name: '创建 RSS/Atom 订阅', exact: true }).count(), 1);
+  await card.getByRole('checkbox', { name: '读取任务事件', exact: true }).check();
+  await card.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await readGrant('zhihu'), undefined);
+  checks.push('A second sync connector reuses the form; cancellation saves nothing');
+  await page.setViewportSize({ width: 390, height: 844 });
+  card = await edit('bilibili');
+  await card.screenshot({ path: join(out, '03-bilibili-mobile.png') });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  checks.push('Mobile layout has no horizontal overflow');
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  card = await edit('bilibili');
+  await card.getByRole('button', { name: '撤销此连接的全部权限', exact: true }).click();
+  await card.getByText('此连接的权限已全部撤销。', { exact: true }).waitFor();
+  assert.deepEqual((await readGrant('bilibili')).capabilities, []);
+  checks.push('Revoke removes both callable capabilities and local rights');
+  assert.deepEqual(errors, []);
+  console.log(JSON.stringify({ checks, errors }, null, 2));
+  await writeFile(join(out, 'report.json'), JSON.stringify({ checks, errors }, null, 2));
+} finally {
+  await browser?.close();
+  await server?.app.close();
+  await rm(temp, { recursive: true, force: true });
+}

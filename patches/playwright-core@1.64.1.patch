@@ -1,0 +1,18 @@
+diff --git a/lib/coreBundle.js b/lib/coreBundle.js
+index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..956845f5885905539f892a5b81076d85ee256fed 100644
+--- a/lib/coreBundle.js
++++ b/lib/coreBundle.js
+@@ -37546,6 +37546,13 @@ var init_crNetworkManager = __esm({
+           this._requestIdToRequestWillBeSentEvent.delete(requestId);
+         } else {
+           const existingRequest = this._requestIdToRequest.get(requestId);
++          // Auth-only interception has no user route to replay. Chromium can
++          // pause an existing navigation again without another willBeSent event.
++          // Leaving it in the pairing map blocks cross-origin login redirects.
++          if (existingRequest && !this._userRequestInterceptionEnabled && !event.redirectedRequestId) {
++            sessionInfo.session._sendMayFail("Fetch.continueRequest", { requestId: event.requestId });
++            return;
++          }
+           const alreadyContinuedParams = existingRequest?._originalRequestRoute?._alreadyContinuedParams;
+           if (alreadyContinuedParams && !event.redirectedRequestId) {
+             sessionInfo.session._sendMayFail("Fetch.continueRequest", {

@@ -102,6 +102,8 @@ try {
     }
     else if (path === '/admin/connections' && method === 'GET') response = { connections };
     else if (path === '/admin/connectors' && method === 'GET') response = { connectors: Object.keys(catalogs).map(id => ({ id, title: id, transport: 'http', has_auth: false })) };
+    else if (path === '/admin/domains/connectors' && method === 'GET') response = { connectors: [] };
+    else if (path === '/admin/subscriptions' && method === 'GET') response = { subscriptions: [] };
     else if (path === '/admin/grants' && method === 'GET') response = { grants };
     else if (path === '/admin/capabilities' && method === 'GET') {
       if (metadataFailure && url.searchParams.get('connector_id') === 'fixture_extension') { status = 503; response = { code: 'FIXTURE_METADATA_UNAVAILABLE', message: '本地能力目录暂时不可用' }; }
@@ -556,6 +558,7 @@ try {
       const beforeGrant = grantPosts();
       clientRefreshFailure = verifyRefreshFailure;
       await clientWorkspace(selected).getByRole('button', { name: '撤销客户端', exact: true }).click();
+      await page.getByRole('dialog', { name: '撤销客户端', exact: true }).getByRole('button', { name: '确认撤销', exact: true }).click();
       await eventually(() => clients.find(client => client.id === selected)?.revoked === true, 'current client revoke reaches the synthetic API');
       const next = clients.find(client => !client.revoked);
       await clientWorkspace(selected).waitFor({ state: 'detached' });

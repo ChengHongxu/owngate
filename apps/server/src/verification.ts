@@ -58,15 +58,15 @@ export class ConnectionVerifier {
     return operation;
   }
 
-  /** A real whoami probe shares the invocation clock, including delayed calls. */
-  noteProbe(connectionId: string, capabilityId: string, sequence: number, updatedIds: string[]): void {
+  /** Login observations share the invocation clock, including cookie-only probes. */
+  noteProbe(connectionId: string, capabilityId: string | undefined, sequence: number, updatedIds: string[]): void {
     const connection = this.deps.getConnection(connectionId);
     if (!connection) return;
     const sequences = this.latestSequences.get(connection) ?? new Map<string, number>();
-    for (const id of new Set([capabilityId, ...updatedIds])) sequences.set(id, Math.max(sequence, sequences.get(id) ?? 0));
+    for (const id of new Set(capabilityId ? [capabilityId, ...updatedIds] : updatedIds)) sequences.set(id, Math.max(sequence, sequences.get(id) ?? 0));
     this.latestSequences.set(connection, sequences);
     const plan = this.deps.getPlan(connectionId);
-    if ((plan.verification?.auth ?? plan.whoami) === capabilityId) this.latestAuthSequences.set(connection, Math.max(sequence, this.latestAuthSequences.get(connection) ?? 0));
+    if (capabilityId === undefined || (plan.verification?.auth ?? plan.whoami) === capabilityId) this.latestAuthSequences.set(connection, Math.max(sequence, this.latestAuthSequences.get(connection) ?? 0));
   }
 
   private async record(result: ResultEnvelope, context: InvocationResultContext, retries = 0): Promise<SupportState | undefined> {

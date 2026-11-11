@@ -1,9 +1,10 @@
+import { DurableCapabilityCard } from '../components/DurableCapabilityCard'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
-import { api, type Capability, type Connection, type Connector, type CookieImportResult, type Envelope, type VerificationResult } from '../lib/api'
+import { api, type Capability, type Connection, type Connector, type Envelope, type VerificationResult } from '../lib/api'
 import { describeAuthError } from '../lib/http'
-import { parseCookieJson, type CookieItem } from '../lib/cookies'
+import { LoginStateSection } from '../components/LoginStateSection'
 import { StatusBadge } from '../components/StatusBadge'
 import { QueryFailure } from '../components/RequestFeedback'
 import { QueryRequestFailure, QueryResult } from '../components/QueryResult'
@@ -50,6 +51,7 @@ function ConnectionDetail({ id, onBack, onOpenScreen }: ConnectionDetailProps) {
   const connectors = useQuery({ queryKey: ['connectors'], queryFn: api.listConnectors })
   const connector = connectors.data?.connectors.find((entry) => entry.id === conn?.connector_id)
   const qc = useQueryClient()
+
 
   const capabilities = useQuery({
     queryKey: ['capabilities', conn?.connector_id, conn?.id, conn?.config],
@@ -177,6 +179,7 @@ function ConnectionDetail({ id, onBack, onOpenScreen }: ConnectionDetailProps) {
       <ul className="card-list connection-capabilities">
         {capabilities.data?.capabilities.map((cap) => {
           const state = conn.capability_states[cap.id] ?? cap.support
+          if (cap.execution?.mode === 'durable') return <DurableCapabilityCard key={`${cap.id}:${resetVersion}`} connection={id} connector={conn.connector_id} capability={cap} state={state} paused={conn.paused === true} />
           return (
             <CapabilityCard key={`${cap.id}:${resetVersion}`} connectionId={id} capability={cap} state={state} paused={conn.paused === true} result={results[cap.id]}
               onStart={() => setResults((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== cap.id)))}
@@ -229,123 +232,6 @@ function ConnectionScope({ connection, onUpdated }: { connection: Connection; on
       <div className="card-actions"><button type="submit" disabled={save.isPending || (scope === 'organization' && !confirmed)}>{save.isPending ? '保存中…' : '保存范围与标签'}</button><button type="button" disabled={save.isPending} onClick={() => { setEditing(false); save.reset() }}>取消</button></div>
     </form></PageDialog>}
   </div>
-}
-
-function LoginStateSection({ id, onUpdated }: { id: string; onUpdated: () => void }) {
-  const qc = useQueryClient()
-  const mounted = useMounted()
-  const [importing, setImporting] = useState(false)
-  const [text, setText] = useState('')
-  const [localError, setLocalError] = useState('')
-  const [imported, setImported] = useState<CookieImportResult | null>(null)
-
-  const refreshConnections = () => {
-    if (!mounted.current) return
-    onUpdated()
-    void invalidateConnectionStatus(qc)
-  }
-
-  const probe = useMutation({
-    mutationFn: () => api.probe(id),
-    onSuccess: refreshConnections,
-  })
-
-  const importCookies = useMutation({
-    mutationFn: (cookies: CookieItem[]) => api.importCookies(id, cookies),
-    onSuccess: (r) => {
-      if (!mounted.current) return
-      // 导入成功后清掉输入框，cookie 值不在页面上停留
-      setText('')
-      setImported(r)
-      refreshConnections()
-    },
-  })
-
-  const closeImport = () => {
-    setImporting(false)
-    setText('')
-    setLocalError('')
-    setImported(null)
-    importCookies.reset()
-  }
-
-  return (
-    <div className="card connection-login">
-        <div className="card-row">
-          <div className="connection-inline-title"><h2 className="card-title">登录态</h2><HelpTip label="登录态说明">检测该连接在服务器浏览器中是否仍处于登录状态。需要登录时，使用上方「打开远程登录」。</HelpTip></div>
-          <button aria-label="立即检测登录态" onClick={() => probe.mutate()} disabled={probe.isPending}>
-            {probe.isPending ? '检测中…' : '检测登录态'}
-          </button>
-        </div>
-        {probe.data && (
-          <div className="card-row">
-            <StatusBadge status={probe.data.status} />
-            {probe.data.reason && <p className="muted small">{probe.data.reason}</p>}
-          </div>
-        )}
-        {probe.isError && <p className="error-text">检测失败：{describeAuthError(probe.error)}</p>}
-      <div className="connection-cookie-import"><button type="button" className="link" onClick={() => setImporting(true)}>导入已有登录态</button></div>
-      {importing && <PageDialog title="导入已有登录态" onClose={closeImport} dismissible={!importCookies.isPending}>
-      <form
-        className="form connection-dialog-form"
-        aria-label="导入已有登录态"
-        onSubmit={(e) => {
-          e.preventDefault()
-          setLocalError('')
-          setImported(null)
-          const parsed = parseCookieJson(text)
-          if (!parsed.ok) return setLocalError(parsed.error)
-          importCookies.mutate(parsed.cookies)
-        }}
-      >
-        <div>
-          <div className="connection-inline-title"><p className="card-title">导入 Cookie</p><HelpTip label="导入登录态说明">
-            适合服务器登录会触发异地验证的站点：在自己电脑上登录后用浏览器扩展导出 cookie（JSON 数组），粘贴到这里。需要二次验证。
-          </HelpTip></div>
-        </div>
-        <label>
-          cookie JSON
-          <textarea
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            rows={6}
-            spellCheck={false}
-            autoComplete="off"
-            disabled={importCookies.isPending}
-            placeholder='[{"name": "SESSDATA", "value": "…", "domain": ".bilibili.com", "path": "/"}]'
-          />
-        </label>
-        {localError && <p className="error-text">{localError}</p>}
-        {importCookies.isError && (
-          <p className="error-text">导入失败：{describeAuthError(importCookies.error)}</p>
-        )}
-        {imported && (
-          <div>
-            <p className={imported.logged_in ? 'card-title status-ok-text' : 'card-title'}>
-              {imported.logged_in ? '✓ 已识别为登录状态' : '已导入，但未识别为登录状态'}
-            </p>
-            {!imported.logged_in && (
-              <p className="muted small">下一步：确认导出时已登录，且包含清单声明的登录 cookie。</p>
-            )}
-            <ul className="plain-list small">
-              {imported.cookies.map((c) => (
-                <li key={`${c.domain}|${c.name}`} className="mono">
-                  {c.name} <span className="muted">· {c.domain}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-        <div className="card-actions">
-          <button className="primary" type="submit" disabled={importCookies.isPending}>
-            {importCookies.isPending ? '导入中…' : '导入'}
-          </button>
-          <button type="button" disabled={importCookies.isPending} onClick={closeImport}>{imported ? '完成' : '取消'}</button>
-        </div>
-      </form>
-      </PageDialog>}
-    </div>
-  )
 }
 
 function VerificationSummary({ result, saved = false }: { result: VerificationResult; saved?: boolean }) {

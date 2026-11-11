@@ -13,8 +13,8 @@ export function SecurityPage({ status, embedded = false }: { status: AuthStatus;
     <section className={embedded ? 'settings-security' : undefined}>
       <div className="section-head">
         <div>
-          <div className="help-heading">{embedded ? <h2>安全设置</h2> : <h1>安全设置</h1>}<HelpTip label="验证方式">敏感操作需要二次验证。已有 Passkey 时必须使用 Passkey；只有 TOTP 时需要密码和验证码。远程登录、导入 Cookie、签发令牌、修改授权和认证设置均受此保护。</HelpTip></div>
-          {status.stepUp && <p className="muted small">当前会话已验证。</p>}
+          <div className="help-heading">{embedded ? <h2>安全设置</h2> : <h1>安全设置</h1>}<HelpTip label="验证方式">{status.mfaRequired === false ? '二次验证强制校验已由服务器配置关闭，当前使用登录会话授权。已绑定的验证方式仍会保留。' : '敏感操作需要二次验证。已有 Passkey 时必须使用 Passkey；只有 TOTP 时需要密码和验证码。远程登录、导入 Cookie、签发令牌、修改授权和认证设置均受此保护。'}</HelpTip></div>
+          {status.mfaRequired === false ? <p className="muted small">二次验证强制校验已关闭</p> : status.stepUp && <p className="muted small">当前会话已验证。</p>}
         </div>
       </div>
       <div className="secondary-security-grid">

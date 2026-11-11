@@ -1,7 +1,7 @@
 import type { ComponentType } from 'react'
 import { Link, createRootRoute, createRoute, createRouter, useParams, type RouteComponent, type RouterHistory } from '@tanstack/react-router'
 
-export type NavigationPage = 'overview' | 'tasks' | 'connections' | 'extensions'
+export type NavigationPage = 'overview' | 'tasks' | 'subscriptions' | 'connections' | 'extensions'
   | 'monitors' | 'proposals' | 'clients' | 'mcp-tools' | 'audit' | 'settings'
 
 export type SettingsSection = 'account' | 'appearance' | 'security'
@@ -14,7 +14,7 @@ export type Route =
   | { name: 'not-found' }
 
 export const pagePaths: Record<NavigationPage, string> = {
-  overview: '/', tasks: '/tasks', connections: '/connections',
+  subscriptions: '/subscriptions', overview: '/', tasks: '/tasks', connections: '/connections',
   extensions: '/extensions', monitors: '/monitors', proposals: '/proposals', clients: '/clients',
   'mcp-tools': '/mcp-tools', audit: '/audit', settings: '/settings',
 }
@@ -22,6 +22,7 @@ export const pagePaths: Record<NavigationPage, string> = {
 export const navigationGroups: ReadonlyArray<{ label: string; items: ReadonlyArray<{ page: NavigationPage; label: string }> }> = [
   { label: '常用', items: [{ page: 'overview', label: '概览' }, { page: 'tasks', label: '任务' }] },
   { label: '接入', items: [{ page: 'connections', label: '连接' }, { page: 'extensions', label: '扩展' }] },
+  { label: '输出', items: [{ page: 'subscriptions', label: '订阅' }] },
   { label: '自动化', items: [{ page: 'monitors', label: '监控通知' }, { page: 'proposals', label: '提案' }] },
   { label: '管理', items: [{ page: 'clients', label: '客户端' }, { page: 'mcp-tools', label: 'MCP 工具' }, { page: 'audit', label: '审计记录' }, { page: 'settings', label: '设置' }] },
 ]

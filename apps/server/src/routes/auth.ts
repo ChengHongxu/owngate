@@ -31,6 +31,7 @@ interface StatusBody {
   authenticated: boolean;
   stepUp: boolean;
   totpEnabled: boolean;
+  mfaRequired: boolean;
   passkeyCount: number;
 }
 
@@ -77,6 +78,7 @@ export async function registerAuthRoutes(app: FastifyInstance, deps: RegisterAut
       authenticated: false,
       stepUp: false,
       totpEnabled: false,
+      mfaRequired: auth.requireMfa,
       passkeyCount: 0,
     };
 

@@ -31,6 +31,7 @@ test('archive includes only deployment files and pins all four images without so
     assert.equal(compose.networks.internal.internal, true);
     assert.deepEqual(compose.services.browser.networks, ['internal']);
     assert.equal(compose.services.server.environment.DB_PATH, '/data/owngate.db');
+    assert.equal(compose.services.server.environment.OWNGATE_REQUIRE_MFA, '${OWNGATE_REQUIRE_MFA:-true}');
     assert.equal(compose.secrets.master_key.file, './secrets/master_key');
     assert.ok(compose.volumes['server-data']);
     const digest = createHash('sha256').update(await readFile(archive)).digest('hex');

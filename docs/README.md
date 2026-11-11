@@ -12,6 +12,9 @@
 | [离线维护](guides/maintenance.md) | 备份、密码恢复、密钥轮换和凭据重置 |
 | [扩展导入](extensions.md) | 安装自己的声明式 HTTP / OpenAPI 连接器 |
 
+- [ChatGPT 对话接入](guides/chatgpt.md)：登录网站账号，通过 CLI / MCP / API 发送消息与连续追问。
+- [连接能力、订阅与会话](guides/domain-resources.md)：基于连接调用查询、配置订阅与通过客户端使用会话。
+
 ## 查阅规格
 
 | 文档 | 内容 |
@@ -26,8 +29,12 @@
 - [架构与信任边界](explanation/architecture.md)：服务职责、数据调用路径与凭据隔离。
 - [产品范围与实现边界](explanation/product-scope.md)：哪些功能已经实现，哪些场景仍需真实环境验证。
 
+- [领域框架](explanation/domain-framework.md)：资源、操作、租约、事件及安全边界。
+- [领域验收](reference/domain-validation.md)：本地协议证据、真实验证范围和初始化。
+
 ## 参与开发
 
+- [连接器开发](guides/develop-domain-connectors.md)：契约 v2、模块加载、协议运行时与契约测试。
 - [贡献指南](../CONTRIBUTING.md)：准备开发环境、定位代码、提交修改。
 - [测试指南](guides/testing.md)：单元测试、浏览器验收、容器隔离和证据范围。
 - [版本发布](guides/releases.md)：推送 tag、发布镜像与部署包、检查发布结果。

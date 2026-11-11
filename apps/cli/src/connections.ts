@@ -7,6 +7,7 @@ export interface GrantedConnection {
   id: string
   connector_id: string
   label: string
+  contract?: number
   granted: string[]
 }
 

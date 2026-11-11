@@ -57,6 +57,27 @@ function timeoutError(): Error {
 }
 
 describe('ProbeScheduler', () => {
+  it('cookie-only login clears auth blocks without claiming an action was verified', async () => {
+    const connection = conn('a', { send: { status: 'needs_auth' } });
+    const onObserved = vi.fn();
+    const { scheduler } = setup([connection], async () => ({ status: 'supported' }), {
+      resolveTarget: () => ({ capabilities: ['send'] }), onObserved,
+    });
+    expect((await scheduler.runOnce('a'))[0]?.status).toBe('supported');
+    expect(connection.capability_states).toEqual({ send: { status: 'unverified' } });
+    expect(onObserved).toHaveBeenCalledWith('a', undefined, 1, ['send']);
+  });
+
+  it('cookie-only auth failure blocks actions without creating a phantom capability', async () => {
+    const connection = conn('a', { send: { status: 'supported' } });
+    const { scheduler } = setup([connection], async () => ({ status: 'needs_auth' }), {
+      resolveTarget: () => ({ capabilities: ['send'] }),
+    });
+    await scheduler.runOnce('a');
+    expect(Object.keys(connection.capability_states)).toEqual(['send']);
+    expect(connection.capability_states.send?.status).toBe('needs_auth');
+  });
+
   it('isolates failures: connection A throwing does not stop B from being written back', async () => {
     const { scheduler, rawRun, connectionMap } = setup(
       [conn('a'), conn('b')],
@@ -142,7 +163,7 @@ describe('ProbeScheduler', () => {
     const results = await scheduler.runOnce();
 
     expect(results).toEqual([
-      { connectionId: 'http-1', status: 'skipped', reason: 'not a browser-transport connection' },
+      { connectionId: 'http-1', status: 'skipped', reason: '连接器未声明浏览器登录检测条件' },
     ]);
     expect(probe).not.toHaveBeenCalled();
   });

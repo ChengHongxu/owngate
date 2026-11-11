@@ -12,7 +12,7 @@ describe('application URLs', () => {
   it('every sidebar destination resolves to its own page', () => {
     const { router } = memoryRouter()
     const items = navigationGroups.flatMap(group => group.items)
-    expect(items).toHaveLength(10)
+    expect(items).toHaveLength(11)
     expect(navigationGroups.find(group => group.label === '常用')?.items.map(item => item.label)).toEqual(['概览', '任务'])
     expect(navigationGroups.find(group => group.label === '接入')?.items.map(item => item.label)).toEqual(['连接', '扩展'])
     expect(new Set(items.map(item => item.page)).size).toBe(items.length)

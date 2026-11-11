@@ -30,6 +30,8 @@ pnpm --filter @owngate/browser exec playwright install --with-deps chromium
 
 GitHub 托管的临时 runner 会先允许 AppArmor 下的非特权用户命名空间，以启用 Chromium 沙箱。这项设置只作用于该次 CI 虚拟机；浏览器测试不会通过关闭 Chromium 沙箱来规避限制。
 
+当前 Playwright 固定版本带有[认证代理导航补丁](../../patches/README.md)。升级浏览器依赖前须运行其中的导航与拦截回归测试。
+
 Linux 默认浏览器缓存通常在 `~/.cache/ms-playwright`；设置 `PLAYWRIGHT_BROWSERS_PATH` 时使用指定目录。生产镜像的安装位置以 [browser Dockerfile](../../apps/browser/Dockerfile) 为准，不依赖宿主浏览器。OwnGate 的受管登录通过 CDP screencast 传送画面，自动化 smoke 则直接使用 Playwright 的 `chromium.launch`、页面 API、响应夹具和截图能力。
 
 运行需要显式启用的真实 Chromium 回归：
@@ -53,6 +55,7 @@ node scripts/ui-state-smoke.mjs --out out/ui/states
 
 | 修改范围 | 对应脚本（`scripts/` 下） |
 |---|---|
+| 新领域资源、授权与本地 HTTP 链路 | `domain-ui-smoke.mjs` |
 | 能力卡片与查询弹窗 | `connection-ui-smoke.mjs` |
 | 连接验证和认证状态 | `connection-status-ui-smoke.mjs` |
 | Schema 与结果展示 | `presentation-ui-smoke.mjs` |
@@ -63,6 +66,8 @@ node scripts/ui-state-smoke.mjs --out out/ui/states
 | 帮助弹层 | `help-ui-smoke.mjs` |
 
 实际运行相关脚本后打开 `out/ui/` 下的 PNG，检查桌面与窄屏布局、文字截断、空态、错误态和弹窗。不要只依据脚本退出码判断视觉设计。
+
+领域资源脚本使用独立临时数据库、真实后台和本地 HTTP 夹具，截图写入 `out/ui/domains/`，不使用已有连接或真实平台账号。
 
 产品与状态脚本主要使用合成 API；认证脚本使用真实本地 server、临时数据库和 Chromium 虚拟 WebAuthn 设备。虚拟设备不能证明实体 Passkey、Windows Hello 或目标 HTTPS 证书可用。
 

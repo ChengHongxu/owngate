@@ -248,6 +248,19 @@ describe('production HTTP manifest integration', () => {
     expect(restored.json().verified).toBe(true);
   });
 
+  it('preserves existing capability grants and field visibility when accessed as a durable asset', async () => {
+    const c=await createClient({pii:true,financial:true,content:true});
+    const resource=await server.domainService.create(c.id,{connection_id:connectionId,connector_id:'managed-query',kind:'asset',config:{capability_id:'account.balance'}});
+    const operation=await server.domainService.submit(c.id,resource.id,'query',{});await server.domainService.tick();await expect.poll(async()=>(await server.domainService.operation(c.id,operation.id)).state).toBe('success');
+    expect((await server.domainService.operation(c.id,operation.id)).result).toMatchObject({data:{email:'fixture@example.invalid'}});
+    await app.inject({method:'POST',url:'/admin/grants',headers:admin.headers,payload:{client_id:c.id,connection_id:connectionId,capabilities:['account.balance'],visibility:{pii:false,financial:true,content:true}}});
+    expect((await server.domainService.operation(c.id,operation.id)).result).toMatchObject({data:{email:null}});
+    const events=await server.domainService.events(c.id,resource.id);expect(events.find(e=>e.type==='operation.result')?.data).toMatchObject({data:{email:null}});
+    await app.inject({method:'POST',url:'/admin/grants',headers:admin.headers,payload:{client_id:c.id,connection_id:connectionId,capabilities:[]}});
+    await expect(server.domainService.operation(c.id,operation.id)).rejects.toMatchObject({code:'CAPABILITY_FORBIDDEN'});
+    await expect(server.domainService.events(c.id,resource.id)).rejects.toMatchObject({code:'CAPABILITY_FORBIDDEN'});
+  });
+
   it('preserves credentials and verified states across restart, then enforces grant revocation', async () => {
     await app.close();
     server = await buildServer({ dbPath: fixtureDb.path }); app = server.app;

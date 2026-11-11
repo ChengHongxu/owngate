@@ -1,0 +1,71 @@
+.gateway-subscription {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding-block: 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+.gateway-result {
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.subscription-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); gap:1rem; }
+.subscription-list h2 { font-size:1rem; margin:0 0 .5rem; }
+.subscription-list .card-actions { margin-top:1rem; }
+.subscription-form-row {display:flex;align-items:end;flex-wrap:wrap;gap:1rem;}
+.subscription-form-row > label { flex:1;min-width:min(100%,160px); }
+.subscription-rights {display:flex;gap:.75rem;flex-wrap:wrap;}
+.subscription-rights label {display:flex;align-items:center;gap:.5rem;min-height:44px;width:auto;padding:.5rem .75rem;border:1px solid var(--border);border-radius:var(--radius);}
+.subscription-rights input[type=checkbox] {width:20px;height:20px;}
+
+.feed-token-hint {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.revoked-feed-credentials { margin-top: 1rem; }
+.revoked-feed-credentials > summary { cursor: pointer; color: var(--muted); }
+
+.subscription-sources-editor { display: grid; gap: 0.75rem; }
+.subscription-source-row { border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem; min-width: 0; display: grid; gap: 0.75rem; }
+.subscription-source-row legend { padding-inline: 0.25rem; font-size: 13px; color: var(--muted); }
+.subscription-source-row summary, .subscription-source-status summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.subscription-source-row details[open] > .subscription-form-row { margin-top: 0.75rem; }
+.subscription-source-status { margin-block: 0.75rem; }
+
+.subscription-choice-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.subscription-choice-options label { display: flex; align-items: center; gap: 8px; width: auto; min-height: 44px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.subscription-choice-options input[type=checkbox] { width: 20px; height: 20px; }
+.subscription-sync-error { display: flex; align-items: center; gap: 8px; margin-block: 12px; }
+.subscription-sync-error > span { min-width: 0; }
+.subscription-sync-error code { overflow-wrap: anywhere; }
+
+/* Connection header and stream rows share a compact, stable alignment. */
+.subscription-group-content:not([hidden]) { display: grid; gap: 12px; }
+.subscription-source-header { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.subscription-source-header > .small { flex: 0 0 auto; }
+.subscription-fold { width: 32px; min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--muted); flex: 0 0 auto; }
+.subscription-connection-select { flex: 1; min-width: 0; }
+.subscription-connection-select select { width: 100%; }
+.subscription-group-heading { display: grid; gap: 2px; flex: 1; padding: 4px 0; min-width: 0; text-align: left; border: 0; background: transparent; overflow-wrap: anywhere; }
+.subscription-group-heading span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subscription-add-source { width: 100%; min-height: 44px; border-style: dashed; }
+.subscription-streams { display: grid; gap: 4px; margin-top: 6px; }
+.subscription-stream-row { display: grid; grid-template-columns: minmax(100px, 1fr); gap: 8px; padding-block: 4px; }
+.subscription-stream-choice { display: flex; align-items: center; gap: 8px; min-height: 44px; width: auto; margin: 0; }
+.subscription-stream-choice input[type=checkbox] { width: 20px; height: 20px; margin: 0; flex: 0 0 auto; }
+.subscription-stream-config { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); align-items: end; gap: 12px; min-width: 0; }
+.subscription-stream-config .schema-field { min-width: 0; }
+.subscription-stream-columns, .subscription-stream-row-compact { display: grid; grid-template-columns: minmax(0, 1fr) 104px; column-gap: 16px; align-items: center; }
+.subscription-stream-columns { padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.subscription-stream-columns > span:last-child { display: flex; align-items: center; gap: 4px; }
+.subscription-stream-row-compact .subscription-stream-config { grid-column: 2; grid-template-columns: minmax(0, 1fr); }
+.subscription-stream-row-compact .subscription-stream-config > span { grid-column: 1 / -1; }
+.schema-field-label-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

@@ -1,3 +1,4 @@
+import { SubscriptionsPage } from './pages/SubscriptionsPage';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Outlet, RouterProvider, useNavigate, useRouterState } from '@tanstack/react-router'
@@ -190,6 +191,7 @@ function PageContent({ route }: { route: Route }) {
     case 'mcp-tools': return <McpToolsPage />
     case 'proposals': return <ProposalsPage />
     case 'audit': return <AuditPage />
+    case 'subscriptions': return <SubscriptionsPage />
     case 'connections': return <ConnectionsPage onOpen={id => go({ name: 'connection', id })} />
     case 'connection': return <ConnectionDetailPage id={route.id} onBack={() => go({ name: 'connections' })}
       onOpenScreen={id => go({ name: 'screen', id })} />

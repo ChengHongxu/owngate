@@ -276,7 +276,7 @@ export async function registerScreenRoutes(app: FastifyInstance, deps: ScreenDep
           const text = raw.toString();
           try {
             const msg = JSON.parse(text) as { type?: unknown; event?: unknown };
-            if (msg?.type !== 'input' || !validInput(msg.event)) return;
+            if (msg?.type !== 'diagnose' && (msg?.type !== 'input' || !validInput(msg.event))) return;
             pendingInputs++;
             inputQueue = inputQueue.then(async () => {
               if (closed) return;
@@ -284,7 +284,7 @@ export async function registerScreenRoutes(app: FastifyInstance, deps: ScreenDep
                 closeBoth(1008, 'session or verification expired');
                 return;
               }
-              if (upstream.readyState === WS_OPEN) upstream.send(JSON.stringify({ type: 'input', event: msg.event }));
+              if (upstream.readyState === WS_OPEN) upstream.send(JSON.stringify(msg.type === 'diagnose' ? { type: 'diagnose' } : { type: 'input', event: msg.event }));
             }).catch(() => closeBoth(1011, 'input unavailable')).finally(() => { pendingInputs--; });
           } catch {
             // Ignore non-JSON client frames.

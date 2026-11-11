@@ -71,7 +71,7 @@ function envelope(connectionId: string, capabilityId = 'account.balance') {
   }
 }
 
-async function fixture(initialConnections: Connection[] = [aff, bilibili]) {
+async function fixture(initialConnections: Connection[] = [aff, bilibili], durable = false) {
   const directory = mkdtempSync(join(tmpdir(), 'owngate-cli-usability-'))
   cleanup.push(async () => { rmSync(directory, { recursive: true, force: true }) })
   const token = 'usability-fixture-token-never-print'
@@ -98,7 +98,13 @@ async function fixture(initialConnections: Connection[] = [aff, bilibili]) {
       if (!connections.some((connection) => connection.id === id)) {
         return send({ error: { code: 'CONNECTION_NOT_FOUND', message: 'Fixture connection unavailable', retryable: false } }, 404)
       }
-      return send({ connection_id: id, capabilities: [balanceCapability] })
+      return send({ connection_id: id, capabilities: [balanceCapability, ...(durable ? [{ ...balanceCapability, id: 'custom.generate', kind: 'action', effect: 'external_send', execution: { mode: 'durable', domain: 'conversation' } }] : [])] })
+    }
+    if (request.method === 'POST' && url === '/api/domains') {
+      if (body.action === 'invoke') return send({ id: body.request_key === 'poll-failure' ? 'op-unreachable' : 'op-fixture', resource_id: body.resource_id ?? 'res-fixture', state: 'pending' });
+      if (body.action === 'status' && body.operation_id === 'op-unreachable') return send({ error: { code: 'TEMPORARY_FAILURE', message: 'Fixture status unavailable', retryable: true } }, 503);
+      if (body.action === 'status') return send({ id: 'op-fixture', state: 'success', result: { text: 'fixture reply' } });
+      if (body.action === 'read') return send({ id: body.resource_id, data: { messages: [] } });
     }
     if (request.method === 'POST' && url === '/api/invoke') {
       return send(envelope(String(body['connection_id']), String(body['capability_id'])))
@@ -144,6 +150,32 @@ async function fixture(initialConnections: Connection[] = [aff, bilibili]) {
     config: () => JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8')) as Record<string, unknown>,
   }
 }
+
+describe('uniform capability invocation', () => {
+  it('uses discovered names, stable keys and explicit contexts without category commands', async () => {
+    const f = await fixture([aff, bilibili], true);
+    const noKey = await f.run(['call', 'AFF', 'custom.generate', '--input', '{"currency":"CNY"}']);
+    expect(noKey.code).toBe(2);
+    expect(f.posts()).toHaveLength(0);
+    const first = await f.run(['call', 'AFF', 'custom.generate', '--key', 'first', '--input', '{"currency":"CNY"}']);
+    expect(first.code).toBe(0);
+    expect(JSON.parse(first.stdout)).toMatchObject({ resource_id: 'res-fixture', state: 'success' });
+    expect(f.posts().find(p => p.body.action === 'invoke')?.body).toMatchObject({ connection_id: aff.id, operation: 'custom.generate', request_key: 'first' });
+    const next = await f.run(['call', 'AFF', 'custom.generate', '--resource', 'res-fixture', '--key', 'next', '--async']);
+    expect(next.code).toBe(4);
+    expect(f.posts().at(-1)?.body).toMatchObject({ resource_id: 'res-fixture', request_key: 'next' });
+    const lostPoll = await f.run(['call', 'AFF', 'custom.generate', '--key', 'poll-failure']);
+    expect(lostPoll.code).toBe(4);
+    expect(JSON.parse(lostPoll.stdout)).toMatchObject({ id: 'op-unreachable', resource_id: 'res-fixture' });
+    expect(f.posts().filter(p => p.body.request_key === 'poll-failure')).toHaveLength(1);
+    const query = await f.run(['call', 'AFF', 'account.balance', '--input', '{"currency":"CNY"}']);
+    expect(query.code).toBe(0);
+    expect(f.posts().at(-1)?.url).toBe('/api/invoke');
+    const help = await f.run(['--help']);
+    expect(help.stdout).not.toContain('conversation');
+    expect(help.stdout).toContain('call');
+  });
+});
 
 describe('spawned CLI usability with isolated loopback fixtures', () => {
   it('shows root help successfully without internal Commander messages or a server request', async () => {

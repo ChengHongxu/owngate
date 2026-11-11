@@ -21,6 +21,7 @@ import {
 } from './client-scope.js';
 
 export interface ClientApiDeps {
+  contract?: (connectorId: string) => number | undefined;
   auth: AuthStore;
   connections: ConnectionStore;
   hashToken: (token: string) => string;
@@ -37,7 +38,7 @@ export async function registerClientApiRoutes(app: FastifyInstance, deps: Client
   app.get('/api/connections', async (request, reply) => {
     const authn = authenticateClient(extractBearerToken(request.headers.authorization), deps.auth, deps.hashToken);
     if (!authn.ok) return sendError(reply, authn.error);
-    return { connections: listGrantedConnections(authn.client.id, deps.auth, deps.connections) };
+    return { connections: listGrantedConnections(authn.client.id, deps.auth, deps.connections).map(connection => ({ ...connection, ...(deps.contract?.(connection.connector_id) ? { contract: deps.contract(connection.connector_id) } : {}) })) };
   });
 
   app.get<{ Params: { id: string } }>('/api/connections/:id/capabilities', async (request, reply) => {

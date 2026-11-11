@@ -1,7 +1,7 @@
 // Login-state probe scheduler — design §4.4.3 (登录态维护) and §4.5 (隔离与故障处理).
 //
 // Every intervalMs (default 6 h) each browser-transport connection runs a
-// lightweight whoami capability through the browser worker:
+// declared login conditions and optional whoami through the browser worker:
 //   - needs_auth → every capability of that connection becomes needs_auth, so
 //     invoke() refuses with AUTH_EXPIRED instead of returning empty data.
 //   - timeout    → state is left alone and the event is audited. One timeout
@@ -28,7 +28,7 @@ export const NEEDS_AUTH_REASON = '登录态已失效，需要重新登录';
 
 export interface ProbeTarget {
   /** Capability id of the lightweight whoami query (manifest login.whoami). */
-  whoami: string;
+  whoami?: string;
   /** All capability ids of this connection; all are marked on needs_auth. */
   capabilities: string[];
 }
@@ -46,16 +46,16 @@ export interface ProbeDeps {
    * Runs one capability probe on the browser worker (POST /v1/probe).
    * Throws on transport failure; a TimeoutError / AbortError is a timeout.
    */
-  probe: (connectionId: string, capabilityId: string) => Promise<{ status: string; reason?: string }>;
+  probe: (connectionId: string, capabilityId?: string) => Promise<{ status: string; reason?: string }>;
   /**
-   * Returns the probe target for browser-transport connections, or undefined
-   * for anything else (HTTP connections are skipped).
+   * Returns a target when the connector declares browser login conditions.
+   * A whoami query is optional; cookie-only authentication is also supported.
    */
   resolveTarget: (connection: Connection) => ProbeTarget | undefined;
   audit: (entry: ProbeAuditEntry) => void;
   /** Shares the trusted server execution clock with ordinary invocations. */
   nextSequence: () => number;
-  onObserved?: (connectionId: string, capabilityId: string, sequence: number, updatedIds: string[]) => void;
+  onObserved?: (connectionId: string, capabilityId: string | undefined, sequence: number, updatedIds: string[]) => void;
   intervalMs?: number;
   /** Injected for tests. */
   now?: () => Date;
@@ -175,7 +175,7 @@ export class ProbeScheduler {
       return this.failure(connectionId, 'error', 'probe.error', e);
     }
     if (target === undefined) {
-      return { connectionId, status: 'skipped', reason: 'not a browser-transport connection' };
+      return { connectionId, status: 'skipped', reason: '连接器未声明浏览器登录检测条件' };
     }
 
     let outcome: { status: string; reason?: string };
@@ -245,7 +245,8 @@ export class ProbeScheduler {
     const next: Record<string, SupportState> = { ...current };
 
     if (status === 'needs_auth') {
-      const ids = new Set([...target.capabilities, target.whoami]);
+      const ids = new Set(target.capabilities);
+      if (target.whoami) ids.add(target.whoami);
       for (const id of ids) {
         if (['disabled', 'unsupported'].includes(current[id]?.status ?? '')) continue;
         next[id] = { status: 'needs_auth', reason: NEEDS_AUTH_REASON, probed_at: probedAt };
@@ -261,7 +262,7 @@ export class ProbeScheduler {
       }
     }
 
-    if (['disabled', 'unsupported'].includes(current[target.whoami]?.status ?? '')) return next;
+    if (!target.whoami || ['disabled', 'unsupported'].includes(current[target.whoami]?.status ?? '')) return next;
     const whoamiState: SupportState = { status, probed_at: probedAt };
     if (reason !== undefined) whoamiState.reason = reason;
     next[target.whoami] = whoamiState;

@@ -6,6 +6,7 @@ type Registry = Pick<ConnectorRegistry, 'getManifest' | 'listCapabilities'>;
 /** Static implementation support and account-specific observations have
  * different meanings. A failure needs an actual observation timestamp. */
 export function effectiveCapabilityState(capability: Capability, observed?: SupportState): SupportState {
+  if (capability.execution?.mode === 'durable') return observed ?? capability.support;
   if (capability.kind !== 'query' || capability.effect !== 'read' || capability.support.status === 'disabled') return { status: 'disabled' };
   if (capability.support.status === 'unsupported') return capability.support;
   const implemented = ['supported', 'partial', 'unverified'].includes(capability.support.status);
@@ -31,7 +32,7 @@ export function summarizeConnectionHealth(
   authenticationCapability?: string,
 ): ConnectionHealth {
   if (connection.paused) return { status: 'paused' };
-  const queries = capabilities.filter(capability => capability.kind === 'query' && capability.effect === 'read');
+  const queries = capabilities.filter(capability => capability.execution?.mode === 'durable' || (capability.kind === 'query' && capability.effect === 'read'));
   if (queries.length === 0) return { status: 'unverified' };
   const states = queries.map(capability => ({ id: capability.id,
     state: effectiveCapabilityState(capability, connection.capability_states[capability.id]) }));

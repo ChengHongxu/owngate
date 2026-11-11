@@ -278,11 +278,17 @@ describe('screen routes', () => {
       expect(fallback.statusCode).toBe(200);
       expect(upstream.sent).toHaveLength(2);
       expect(JSON.stringify(built.audits)).not.toContain('private fixture input');
+      socket.send(JSON.stringify({ type: 'diagnose', event: { ignored: 'untrusted' } }));
+      await vi.waitFor(() => expect(upstream.sent).toHaveLength(3));
+      expect(JSON.parse(upstream.sent[2]!)).toEqual({ type: 'diagnose' });
+      const healthResult = new Promise<string>(resolve => socket.once('message', data => resolve(data.toString())));
+      upstream.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify({ type: 'page_health', state: 'unresponsive' }) }));
+      expect(JSON.parse(await healthResult)).toEqual({ type: 'page_health', state: 'unresponsive' });
       authorised = false;
       const closed = new Promise<number>((resolve) => socket.once('close', resolve));
-      socket.send(JSON.stringify({ type: 'input', event: { type: 'text', text: 'after revocation' } }));
+      socket.send(JSON.stringify({ type: 'diagnose' }));
       expect(await closed).toBe(1008);
-      expect(upstream.sent).toHaveLength(2);
+      expect(upstream.sent).toHaveLength(3);
     } finally { socket.close(); }
   });
 });

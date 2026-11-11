@@ -72,6 +72,40 @@ describe('authenticated screencast input', () => {
     }
   })
 
+  it('reports reload failure without exposing OAuth parameters or losing the input channel', async () => {
+    const input = vi.spyOn(ScreencastSession.prototype, 'input')
+      .mockRejectedValueOnce(new Error('page.reload: Timeout 10000ms exceeded https://login.test/?code=secret'))
+      .mockResolvedValue(undefined)
+    const sessions = new FakeSessionManager()
+    const { app } = await buildBrowserServer({ sessionManager: sessions })
+    try {
+      const { stream_token } = await sessions.startLogin('diagnostic-fixture', 'https://login.test/', {
+        successWhen: [{ type: 'cookie', name: 'session', domain: '.login.test' }],
+      })
+      const path = '/v1/screencast?token=' + stream_token
+      const signed = signRequest('', SECRET, { method: 'GET', path })
+      await app.ready()
+      const socket = await app.injectWS(path, { headers: { 'x-og-sig': signed['X-Og-Sig'], 'x-og-ts': signed['X-Og-Ts'], 'x-og-nonce': signed['X-Og-Nonce'] } })
+      const messages: { type: string; code?: string; message?: string }[] = []
+      socket.on('message', (data: Buffer) => messages.push(JSON.parse(data.toString())))
+      await until(() => sessions.world.launched[0]!.ctx.page.cdpCommands.includes('Page.startScreencast'))
+      socket.send(JSON.stringify({ type: 'input', event: { type: 'reload' } }))
+      await until(() => messages.some(message => message.type === 'input_error'))
+      expect(messages.find(message => message.type === 'input_error')).toMatchObject({ code: 'PAGE_LOAD_TIMEOUT' })
+      expect(JSON.stringify(messages)).not.toContain('secret')
+      socket.send(JSON.stringify({ type: 'diagnose' }))
+      await until(() => messages.some(message => message.type === 'page_health'))
+      expect(messages.find(message => message.type === 'page_health')).toMatchObject({ state: 'unavailable' })
+      socket.send(JSON.stringify({ type: 'input', event: { type: 'reload' } }))
+      await until(() => input.mock.calls.length === 2)
+      socket.close()
+    } finally {
+      input.mockRestore()
+      await sessions.closeAll()
+      await app.close()
+    }
+  })
+
   it('routes allowed input to CDP and refuses arbitrary commands', async () => {
     const sessions = new FakeSessionManager()
     const { app } = await buildBrowserServer({ sessionManager: sessions })

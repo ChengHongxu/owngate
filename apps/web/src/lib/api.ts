@@ -49,6 +49,7 @@ export interface ResultPresentation {
 }
 
 export interface Capability {
+  execution?: { mode: 'durable'; domain: 'query' | 'sync' | 'conversation' }
   id: string
   kind: 'query' | 'action'
   title: string
@@ -124,6 +125,7 @@ export interface ExecutionTrace {
 }
 
 export interface AuthStatus {
+  mfaRequired: boolean
   hasUser: boolean
   authenticated: boolean
   stepUp: boolean
@@ -200,8 +202,8 @@ export const api = {
   listGrants: () => call<{ grants: Grant[] }>('/admin/grants'),
   createClient: (input: { label: string; expires_at?: string | null }) =>
     call<Client & { token: string }>('/admin/clients', { method: 'POST', body: input }),
-  revokeClient: (id: string) =>
-    call<{ ok: boolean }>(`/admin/clients/${enc(id)}/revoke`, { method: 'POST' }),
+  revokeClient: (id: string, stop_subscription_sync = false) =>
+    call<{ ok: boolean }>(`/admin/clients/${enc(id)}/revoke`, { method: 'POST', body: {stop_subscription_sync} }),
   setGrant: (input: Grant) => call<Grant>('/admin/grants', { method: 'POST', body: input }),
   // ── connections ──
   listConnections: () => call<{ connections: Connection[] }>('/admin/connections'),

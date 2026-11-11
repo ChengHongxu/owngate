@@ -1,3 +1,5 @@
+import { pageHealth } from './page-health.js'
+import { screenInputFailure, screenOrigin } from './screen-diagnostics.js'
 // Browser worker RPC server entry point (design doc §13.1)
 // Exposes HMAC-authenticated HTTP endpoints + a WebSocket screencast channel.
 //
@@ -354,7 +356,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
         ...(diagnostics ? { diagnostics: diagnostics.finish() } : {}) })
     }
 
-    const fingerprint = canonical({ connectionId, connectorId: connectorId ?? 'bilibili', capability, params, diagnostics: Boolean(diagnostics) })
+    const fingerprint = canonical({ connectionId, connectorId: connectorId ?? '', capability, params, diagnostics: Boolean(diagnostics) })
     const now = Date.now()
     for (const [id, entry] of checkCache) if (entry.expiresAt <= now) checkCache.delete(id)
     // Bind execution ids to their original inputs, including the connection.
@@ -497,6 +499,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     let closed = false
     let session: ScreencastSession | undefined
     let qrTimer: NodeJS.Timeout | undefined
+    let pageStatusTimer: NodeJS.Timeout | undefined
     let onContextClose: (() => void) | undefined
     // When the worker closes the socket it cleans up at once instead of
     // waiting for the 'close' event, which only fires after the closing
@@ -514,6 +517,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
       closed = true
       detach()
       if (qrTimer) clearInterval(qrTimer)
+      if (pageStatusTimer) clearInterval(pageStatusTimer)
       if (onContextClose) entry?.context.off('close', onContextClose)
       if (session) {
         const stopped = session.stop().catch((e: Error) => {
@@ -539,6 +543,12 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
       closeWith(1011, 'browser viewport unavailable')
       return
     }
+    const sendPageStatus = () => {
+      if (closed || socket.readyState !== WS_OPEN) return;
+      socket.send(JSON.stringify({ type: 'page_status', origin: screenOrigin(page.url()), closed: page.isClosed(), pages: entry.context.pages().filter(p => !p.isClosed()).length }));
+    };
+    pageStatusTimer = setInterval(sendPageStatus, 2_000);
+    sendPageStatus();
     const qrSelector = sessionManager.getQrSelector(connectionId)
     const started = new ScreencastSession(page)
     try {
@@ -564,20 +574,32 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     // to preserve key/mouse order and never log text or password contents.
     let inputQueue = Promise.resolve()
     let pendingInputs = 0
+    let healthPending = false
     socket.on('message', (raw: Buffer, isBinary: boolean) => {
       if (closed || isBinary || raw.length > 16_384) return
       let message: unknown
       try { message = JSON.parse(raw.toString()) } catch { return }
       const envelope = bodyOf(message)
+      if (envelope?.['type'] === 'diagnose') {
+        if (healthPending) return
+        healthPending = true
+        void pageHealth(page).then(health => {
+          if (!closed && socket.readyState === WS_OPEN) socket.send(JSON.stringify({ type: 'page_health', ...health }))
+          app.log.info({ connectionId, origin: screenOrigin(page.url()), ...health }, 'remote login page health')
+        }).finally(() => { healthPending = false })
+        return
+      }
       if (envelope?.['type'] !== 'input') return
       const input = parseScreenInput(envelope['event'])
       if (!input || pendingInputs >= 100) return
       pendingInputs++
       inputQueue = inputQueue.then(async () => {
         if (!closed) await started.input(input)
-      }).catch(() => {
+      }).catch((error: unknown) => {
+        const failure = screenInputFailure(error);
+        app.log.warn({ connectionId, operation: input.type, code: failure.code, origin: screenOrigin(page.url()), pageClosed: page.isClosed() }, 'remote login input failed');
         if (!closed && socket.readyState === WS_OPEN) {
-          socket.send(JSON.stringify({ type: 'input_error', message: '页面暂时无法接收输入，请重试或重新打开画面。' }))
+          socket.send(JSON.stringify({ type: 'input_error', ...failure }))
         }
       }).finally(() => { pendingInputs-- })
     })

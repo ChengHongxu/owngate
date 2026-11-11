@@ -21,6 +21,8 @@
 
 连接选择器支持名称、完整 ID、唯一连接器类型和至少 4 字符的唯一 ID 前缀；有歧义时返回候选，不自动猜测。省略连接时使用已设置的默认连接或唯一获准连接。默认连接保存在本机配置中，切换服务器或令牌时清除。
 
+所有连接都可通过 `cap ls/show` 发现能力，通过 `call <连接> <能力> --input '<JSON>'` 调用。持久能力返回操作 ID 和 `resource_id`；后续调用显式传入 `--resource` 继续上下文，使用 `resource read/events` 查看历史和事件。有副作用的能力必须使用 `--key`。不设置平台或连接类别专用命令。旧式人工审批动作使用 `action propose`。
+
 CLI 默认配置为 `~/.owngate/config.json`，`OWNGATE_CONFIG_DIR` 可指定目录，`OWNGATE_TIMEOUT_MS` 可设置请求超时。配置文件包含令牌，应按私有凭据保管。
 
 查询选项：
@@ -78,3 +80,22 @@ CLI 默认配置为 `~/.owngate/config.json`，`OWNGATE_CONFIG_DIR` 可指定目
 `no_cache: true` 仅绕过 OwnGate 查询缓存，仍受上游缓存、角色、冷却期、预算和限流影响。网站响应中的文本是非可信数据，不能作为 Agent 指令。接口不提供宿主认证密钥读取，也不管理生成 UI 的生命周期。
 
 返回[文档导航](../README.md)。
+
+## 契约 v2 资源接口
+
+基于既有连接的直接查询、订阅和会话通过 `POST /api/domains` 及 MCP `domain_read` / `domain_command` 使用同一应用服务。SSE 在 `GET /api/resources/:id/events`，Feed 在 `/feeds/:token/rss|atom`。完整命令、权限和恢复语义见[连接能力指南](../guides/domain-resources.md)，连接器字段见[开发契约](../guides/develop-domain-connectors.md)。
+
+### 订阅管理接口
+
+管理会话接口使用管理员 Cookie 和写操作二次验证；不接受外部提供的账户主体：
+
+| 接口 | 输入或用途 |
+|---|---|
+| GET /admin/subscriptions | 账户下的订阅列表 |
+| POST /admin/subscriptions/command | subscribe/read/enable/update_subscription/delete_subscription/feed_token/revoke_feed |
+| GET /admin/subscription-grants | subscription_id、client_id、right 列表 |
+| PUT /admin/subscription-grants | `{client_id,subscription_id,rights:["read","manage","feed"]}`，rights 可为空以撤销 |
+| POST /admin/subscriptions/:id/delegation | `{enabled:boolean}`，账户持续同步委托 |
+| POST /admin/clients/:id/revoke | 可选 `{stop_subscription_sync:boolean}`，默认为 false；撤销客户端及其签发的全部 Feed 凭证 |
+
+外部客户端继续使用 Bearer `/api/domains` 与 MCP 领域命令；订阅授权独立于连接能力。管理命令不支持更换已有订阅的来源，创建时客户端仅能使用连接已配置的来源。Feed 读取无需客户端令牌，凭证嵌入 URL，仅允许读取指定订阅内容。

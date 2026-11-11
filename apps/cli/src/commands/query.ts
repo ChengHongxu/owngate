@@ -1,3 +1,4 @@
+import { waitForOperation } from './gateway.js'
 import { Command } from 'commander'
 import pc from 'picocolors'
 import { apiCall, ApiError } from '../http.js'
@@ -77,6 +78,13 @@ export function createQueryCommand(): Command {
         return
       }
       const connection = await resolveConnection(connectionId)
+      if (connection.contract === 2) {
+        const ticket = await apiCall('/api/domains', 'POST', { action: 'invoke', connection_id: connection.id, connector_id: connection.connector_id, operation: capabilityId, input, no_cache: !options.cache }) as { id: string }
+        const result = options.async ? ticket : await waitForOperation(ticket.id, waitMs)
+        console.log(JSON.stringify(result, null, 2))
+        process.exitCode = 'state' in result ? (result['state'] === 'success' ? 0 : ['pending', 'running', 'reconciling'].includes(String(result['state'])) ? EXIT_CODE.pending : 1) : EXIT_CODE.pending
+        return
+      }
       const body = { connection_id: connection.id, capability_id: capabilityId, input, ...(!options.cache ? { no_cache: true } : {}) }
       if (options.async) {
         console.log(JSON.stringify(await apiCall('/api/tasks', 'POST', body), null, 2))

@@ -17,6 +17,8 @@ export const STATUS_STYLES: Record<string, { label: string; icon: IconName; clas
   broken: { label: '故障', icon: 'close', className: 'status status-error' },
   ok: { label: '成功', icon: 'check', className: 'status status-ok' },
   error: { label: '失败', icon: 'close', className: 'status status-error' },
+  skipped: { label: '未检测', icon: 'minus', className: 'status status-muted' },
+  timeout: { label: '检测超时', icon: 'clock', className: 'status status-warn' },
   pending: { label: '待处理', icon: 'clock', className: 'status status-warn' },
   running: { label: '执行中', icon: 'clock', className: 'status status-warn' },
   success: { label: '成功', icon: 'check', className: 'status status-ok' },

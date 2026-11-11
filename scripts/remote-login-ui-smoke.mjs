@@ -90,14 +90,17 @@ async function fixture({ width = 1280, colorScheme = 'dark' } = {}) {
       state.opens++;
       return route.fulfill({ json: { ticket: 'synthetic-ticket', ws_path: `/ws/screen/ui-remote?ticket=synthetic-${state.opens}` } });
     }
-    if (path === '/admin/screen/ui-remote/status' && method === 'GET') { state.polls++; return route.fulfill({ json: { status: state.status } }); }
+    if (path === '/admin/screen/ui-remote/status' && method === 'GET') { state.polls++; return route.fulfill({ json: { status: state.status, reason: 'waiting for login' } }); }
     if (path === '/admin/screen/ui-remote/stop' && method === 'POST') { state.stops++; return route.fulfill({ json: { ok: true } }); }
     report.unexpected.push(`${method} ${path}`);
     return route.fulfill({ status: 404, json: { code: 'FIXTURE_UNEXPECTED' } });
   });
   await context.routeWebSocket(url => new URL(url).pathname === '/ws/screen/ui-remote', ws => {
     state.sockets.push(ws);
-    ws.onMessage(() => {});
+    ws.onMessage(raw => {
+      const message = JSON.parse(raw);
+      if (message.type === 'diagnose' && !state.dropHealth) ws.send(JSON.stringify({ type: 'page_health', state: 'unresponsive' }));
+    });
   });
   const target = await context.newPage();
   await target.goto(`${origin}/connections/ui-remote/login`);
@@ -307,6 +310,36 @@ try {
       }
     });
     page = current.page;
+    await check('Input errors persist across status polls and page diagnostics remain optional', async () => {
+      current.state.sockets.at(-1).send(JSON.stringify({ type: 'page_status', origin: 'https://login.test', closed: false, pages: 2 }));
+      current.state.sockets.at(-1).send(JSON.stringify({ type: 'input_error', code: 'PAGE_LOAD_TIMEOUT', message: '页面加载超时。请检查网络与代理。' }));
+      await page.getByRole('alert').waitFor();
+      assert.equal(await page.getByText('waiting for login', { exact: true }).count(), 0, 'raw polling status stays hidden');
+      assert.equal(await page.getByRole('dialog').count(), 0, 'diagnostics are hidden by default');
+      const beforeDialog = await page.locator('.screen-canvas').boundingBox();
+      const before = current.state.polls;
+      await eventually(() => current.state.polls > before, 'a status poll occurs after the error');
+      assert(await page.getByRole('alert').isVisible(), 'polling must not hide input failures');
+      await page.getByRole('button', { name: '诊断', exact: true }).click();
+      await page.getByRole('dialog', { name: '远程登录诊断' }).waitFor();
+      await page.getByText('https://login.test', { exact: true }).waitFor();
+      assert.deepEqual(await page.locator('.screen-canvas').boundingBox(), beforeDialog, 'opening diagnostics never moves the remote viewport');
+      await page.getByRole('button', { name: '检查页面响应', exact: true }).click();
+      await page.getByText('页面未响应：3 秒内无法读取页面状态。', { exact: false }).waitFor();
+      current.state.dropHealth = true;
+      await page.getByRole('button', { name: '检查页面响应', exact: true }).click();
+      await page.getByText('诊断请求超时：', { exact: false }).waitFor({ timeout: 10000 });
+      assert(await page.getByRole('button', { name: '检查页面响应', exact: true }).isEnabled(), 'lost replies allow retry after the deadline');
+      current.state.dropHealth = false;
+      await page.getByRole('button', { name: '检查页面响应', exact: true }).click();
+      await page.getByText('页面未响应：3 秒内无法读取页面状态。', { exact: false }).waitFor();
+      await shot('remote-login-diagnostics');
+      await page.mouse.click(5, 5);
+      assert(await page.getByRole('dialog').isVisible(), 'outside clicks never dismiss diagnostics');
+      await page.getByRole('button', { name: '关闭远程登录诊断', exact: true }).click();
+      assert.equal(await page.getByRole('dialog').count(), 0);
+      assert.deepEqual(await page.locator('.screen-canvas').boundingBox(), beforeDialog, 'closing diagnostics keeps the remote viewport stable');
+    });
     await check('A successful login poll closes the stream without replaying pending images', async () => {
       await holdImage(); send(current.state, current.images.old); await imageHeld();
       current.state.status = 'success';

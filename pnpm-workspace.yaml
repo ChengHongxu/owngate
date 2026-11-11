@@ -6,3 +6,5 @@ allowBuilds:
   argon2: true
   better-sqlite3: true
   esbuild: true
+patchedDependencies:
+  playwright-core@1.64.1: patches/playwright-core@1.64.1.patch

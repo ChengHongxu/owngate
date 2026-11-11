@@ -1,3 +1,4 @@
+import { conversationAdapters } from './conversation/index.js'
 // Browser capabilities execute against the connection's isolated cookie jar.
 
 import type { BrowserContext } from 'playwright'
@@ -33,9 +34,11 @@ export async function execCapability(
   params: Record<string, unknown>,
   deadlineMs: number,
   signal?: AbortSignal,
-  connectorId = 'bilibili',
+  connectorId = '',
   diagnostics?: BrowserDiagnostics,
 ): Promise<ExecResult> {
+  const conversation = conversationAdapters.get(connectorId)
+  if (conversation && capability === 'conversation.send') return conversation(context, params, deadlineMs, signal)
   if (!SOCIAL_PLATFORMS.includes(connectorId as Platform)) {
     return { status: 'error', error: workerError('CAPABILITY_UNSUPPORTED', 'this browser connector has no executor', 'choose a supported connector') }
   }

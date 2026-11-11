@@ -124,6 +124,7 @@ PORT=$port
 BIND_HOST=127.0.0.1
 OWNGATE_ORIGIN=$origin
 OWNGATE_RP_ID=$rp_id
+OWNGATE_REQUIRE_MFA=true
 LOG_LEVEL=info
 ENV
 docker compose --project-directory "$temporary/bundle" -f "$temporary/bundle/compose.yaml" config --quiet

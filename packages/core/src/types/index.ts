@@ -83,6 +83,8 @@ export interface VerificationPlan {
 }
 
 export interface Capability {
+  /** Durable operations use their own effect/idempotency gate instead of legacy query proposals. */
+  execution?: { mode: 'durable'; domain: 'query' | 'sync' | 'conversation' };
   id: string;
   kind: CapabilityKind;
   title: string;

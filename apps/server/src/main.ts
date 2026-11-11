@@ -1,3 +1,15 @@
+import { requireMfaFromEnv } from './auth/policy.js';
+import { registerManagedFeeds } from './domains/managed-feed.js';
+import { ACCOUNT } from './domains/subscriptions.js';
+import { registerDomainCatalog, connectionPermissions } from './domains/catalog.js';
+import { managedQueryPolicy } from './domains/managed-query.js';
+import { DomainRegistry, DomainError, referenceConnectors, loadTrustedDomainConnectors } from '@owngate/connector-runtime/domains';
+import { DomainStore } from './domains/store.js';
+import { DomainService } from './domains/service.js';
+import { DomainHttpRuntime } from './domains/runtime.js';
+import { DomainRuntimeRegistry, resourceAuthorization } from './domains/authorization.js';
+import { DomainApplication } from './domains/application.js';
+import { registerDomainRoutes } from './domains/routes.js';
 // apps/server entry point — wires all packages together and exposes three
 // entry points: REST, MCP (Streamable HTTP), and the admin backend.
 
@@ -219,6 +231,12 @@ export async function buildServer(options: BuildServerOptions = {}) {
   const connectionMap = new Map<string, Connection>();
   const clientMap = new Map<string, Client>();
   const grantMap = new Map<string, Grant[]>();
+  const domainRegistry = new DomainRegistry();
+  for (const connector of referenceConnectors()) domainRegistry.register(connector);
+  if (process.env['OWNGATE_DOMAIN_CONNECTORS_DIR'])
+    await loadTrustedDomainConnectors(domainRegistry, process.env['OWNGATE_DOMAIN_CONNECTORS_DIR']);
+  registerManagedFeeds(domainRegistry, connectorRegistry);
+  registerDomainCatalog(domainRegistry, connectorRegistry);
   await restoreState(db, connectionMap, clientMap, grantMap, vault, connectorRegistry);
   for (const conn of connectionMap.values()) {
     const credentials = connectorRegistry.getCredentials(conn.id) ?? {};
@@ -360,6 +378,95 @@ export async function buildServer(options: BuildServerOptions = {}) {
   if (options.onRoute !== undefined) app.addHook('onRoute', options.onRoute);
 
   const taskService = new TaskService({ db, vault, services, invokeOpts, getClientById: (id) => clientMap.get(id), isAdminActive: async (id) => !!await db.getAdminById(id) });
+  const domainStore = new DomainStore(db, vault);
+  await domainStore.init();
+  const domainHttp = new DomainHttpRuntime(
+    (id) => connectionMap.get(id),
+    (connection, connector) =>
+      domainRegistry.get(connector).definition.auth.kind === 'bearer'
+        ? connectorRegistry.getCredentials(connection)?.[
+            'access_token'
+          ]
+        : undefined,
+  );
+  const domainRuntimes = new DomainRuntimeRegistry();
+  domainRuntimes.register('managed-query', async (owner, connection, input, signal) => {
+    signal.throwIfAborted();
+    if (typeof input['capability_id'] !== 'string') throw new DomainError('CAPABILITY_REQUIRED');
+    const result = await invoke(
+      { connection_id: connection, capability_id: input['capability_id'], input: input['input'] ?? {} },
+      services,
+      invokeOpts,
+      { kind: 'client', client_id: owner },
+    );
+    signal.throwIfAborted();
+    if (result.outcome === 'error') throw new DomainError(result.error?.code ?? 'QUERY_FAILED');
+    return result;
+  });
+  domainRuntimes.register('managed-feed', async (owner, connection, input, signal) => {
+    signal.throwIfAborted();
+    const conn = connectionMap.get(connection);
+    const declaration = conn && connectorRegistry.getManifest(conn.connector_id)?.compiled.subscription;
+    if (!declaration || input['capability_id'] !== declaration.capability)
+      throw new DomainError('CAPABILITY_FORBIDDEN', 403);
+    const result = await invoke(
+      { connection_id: connection, capability_id: declaration.capability, input: input['input'] ?? {}, no_cache: true },
+      services, invokeOpts,
+      owner === ACCOUNT ? { kind: 'admin', user_id: ACCOUNT } : { kind: 'client', client_id: owner },
+    );
+    signal.throwIfAborted();
+    if (result.outcome === 'error') throw new DomainError(result.error?.code ?? 'QUERY_FAILED');
+    return result;
+  });
+  // Protocol bridge: platform interaction stays in the browser adapter.
+  domainRuntimes.register('managed-conversation', async (_owner, connection, input, signal) => {
+    signal.throwIfAborted();
+    const conn = connectionMap.get(connection);
+    if (!conn || typeof input['operation_id'] !== 'string') throw new DomainError('CONNECTION_NOT_FOUND', 404);
+    const result = await browserClient.check({
+      connection_id: connection, connector_id: conn.connector_id,
+      exec_id: input['operation_id'], capability: 'conversation.send',
+      params: input, deadline_ms: 180_000, egress_policy: egressPolicy(conn, connectorRegistry),
+    });
+    signal.throwIfAborted();
+    if (result.status !== 'ok') throw new DomainError(result.error?.code ?? 'CONVERSATION_FAILED');
+    return result.data;
+  });
+  const managedPolicy = managedQueryPolicy(domainStore, domainRegistry, services, invokeOpts);
+  const resourcePolicy = resourceAuthorization(domainStore, authStore, connStore, domainRegistry);
+  const domainService = new DomainService({
+    store: domainStore,
+    registry: domainRegistry,
+    observe: async (id, operation, state, error) => {
+      const connection = connectionMap.get(id);
+      if (!connection || !domainService.isConnector(connection.connector_id)) return;
+      const status = state === 'success' ? 'supported' : state === 'needs_auth' ? 'needs_auth' : ['failed', 'unknown', 'needs_human'].includes(state) ? 'unavailable' : undefined;
+      if (!status) return;
+      const at = new Date().toISOString();
+      const states = { ...connection.capability_states, [operation]: { status, probed_at: at, ...(error ? { reason: error } : {}) } } as Record<string, SupportState>;
+      await db.updateConnectionStates(id, states, at); connection.capability_states = states; connection.updated_at = at;
+    },
+    configuration: (id) => connectionMap.get(id)?.config ?? {},
+    connections: () => [...connectionMap.values()].map(connection => ({
+      id: connection.id,
+      label: connection.label,
+      connector_ids: domainRegistry.list().some(d => d.id === connection.connector_id) ? [connection.connector_id] : [],
+    })),
+    authorize: async (owner, connection, resource, right) => {
+      await resourcePolicy(owner, connection, resource, right);
+      await managedPolicy.authorize(owner, resource);
+    },
+    project: managedPolicy.project,
+    binding: async (connection, connector) => {
+      if (domainRegistry.get(connector).definition.operations.every(op => op.runtime === 'managed-query') && connectorRegistry.getManifest(connectionMap.get(connection)?.connector_id ?? '')) return;
+      if (connectionMap.get(connection)?.connector_id !== connector) throw new DomainError('CONNECTOR_NOT_BOUND', 403);
+    },
+    request: (connection, connector, url, init) => domainHttp.request(connection, connector, url, init),
+    protocol: (...args) => domainRuntimes.call(...args),
+    audit: async (owner, action, target) =>
+      auditStore.append({ client_id: owner, action, target, detail: { domain: 2 } }),
+  });
+  const domainApplication = new DomainApplication(domainService);
   const actionService = new ActionService({ db, vault, services, invokeOpts });
   await actionService.init();
   const monitorService = new MonitorService({ db, vault,
@@ -393,9 +500,9 @@ export async function buildServer(options: BuildServerOptions = {}) {
     },
     resolveTarget: (connection): ProbeTarget | undefined => {
       const login = connectorRegistry.getLogin(connection.connector_id);
-      if (!login || !login.whoami) return undefined;
+      if (!login) return undefined;
       const caps = connectorRegistry.listCapabilities(connection.connector_id, connection);
-      return { whoami: login.whoami, capabilities: caps.filter((c) => c.kind === 'query' && !['disabled', 'unsupported'].includes(c.support.status)).map((c) => c.id) };
+      return { ...(login.whoami ? { whoami: login.whoami } : {}), capabilities: caps.filter((c) => !['disabled', 'unsupported'].includes(c.support.status)).map((c) => c.id) };
     },
     audit: (entry) => auditStore.append({
       client_id: undefined,
@@ -410,12 +517,12 @@ export async function buildServer(options: BuildServerOptions = {}) {
 
   // Start probe scheduler only in production; tests control it explicitly.
   app.addHook('onReady', async () => {
-    if (!process.env['VITEST']) { probeScheduler.start(); taskService.start(); monitorService.start(); }
+    if (!process.env['VITEST']) { probeScheduler.start(); taskService.start(); monitorService.start(); domainService.start(); }
   });
 
   app.addHook('onClose', async () => {
     probeScheduler.stop();
-    await Promise.all([taskService.stop(), monitorService.stop()]);
+    await Promise.all([taskService.stop(), monitorService.stop(), domainService.stop()]);
     try { await dbLease.release(); } finally { await db.close(); }
   });
 
@@ -427,6 +534,7 @@ export async function buildServer(options: BuildServerOptions = {}) {
   // registerAuthRoutes installs @fastify/cookie (fastify-plugin, so it leaks
   // out to routes registered afterwards).
   const authService = createAuthService({
+    requireMfa: requireMfaFromEnv(),
     db,
     vault,
     rpID: process.env['OWNGATE_RP_ID'] ?? 'localhost',
@@ -442,12 +550,13 @@ export async function buildServer(options: BuildServerOptions = {}) {
   await httpRuntime.init(app);
 
   // Register route modules
-  await registerRestRoutes(app, { services, invokeOpts, tasks: taskService });
-  mcpController = await registerMcpRoutes(app, { db, services, invokeOpts, tasks: taskService, actions: actionService, listConnectionIds: () => [...connectionMap.keys()] });
+  await registerRestRoutes(app, { services, invokeOpts, tasks: taskService, domains: domainApplication });
+  mcpController = await registerMcpRoutes(app, { db, services, invokeOpts, tasks: taskService, actions: actionService, domains: domainApplication, listConnectionIds: () => [...connectionMap.keys()] });
   const getAdminUserId = async (request: import('fastify').FastifyRequest) => {
     const sid = request.cookies[SESSION_COOKIE]; return sid ? (await authService.getSession(sid))?.userId ?? null : null;
   };
-  await registerTaskRoutes(app, { tasks: taskService, services, invokeOpts, getAdminUserId });
+  await registerDomainRoutes(app,{application:domainApplication,services,invokeOpts,audit:async(action,target)=>auditStore.append({client_id:undefined,action,target,detail:{domain:2}})});
+  await registerTaskRoutes(app, { tasks: taskService, services, invokeOpts, getAdminUserId, domains: domainApplication });
   await registerMonitorRoutes(app, { service: monitorService });
   await registerExtensionRoutes(app, { service: extensionService });
   const getCapability = (id: string, capId: string) => { const connection = connectionMap.get(id); return connection ? connectorRegistry.getCapability(connection.connector_id, capId, connection) : undefined; };
@@ -476,12 +585,15 @@ export async function buildServer(options: BuildServerOptions = {}) {
   });
   await registerProductRoutes(app, { db, services, invokeOpts, connections: connectionMap, connectorRegistry, browser: browserClient, getAdminUserId, invalidate: () => cacheStore.invalidate('') as Promise<void>, cancelConnection: (id) => taskService.cancelConnection(id), resetLimits: (id) => executionLimits.reset(id), notifyChanged });
   await registerClientApiRoutes(app, {
+    contract: (id) => domainService.isConnector(id) ? 2 : undefined,
     auth: authStore,
     connections: connStore,
     hashToken: invokeOpts.hashToken,
     listCapabilities: (connectorId) => connectorRegistry.listCapabilities(connectorId),
   });
   await registerAdminRoutes(app, {
+    grantScopes: id => { const definition = domainRegistry.list().find(d => d.id === id); return definition ? connectionPermissions(definition).map(p => p.id) : [] },
+    isRuntimeConnector: id => domainService.isConnector(id),
     db,
     vault,
     connectionMap,
@@ -566,14 +678,14 @@ export async function buildServer(options: BuildServerOptions = {}) {
     // SPA fallback: unknown non-API paths return index.html
     app.setNotFoundHandler(async (request, reply) => {
       const url = request.raw.url ?? '/';
-      if (url.startsWith('/api') || url.startsWith('/admin') || url.startsWith('/mcp') || url.startsWith('/auth') || url.startsWith('/ws') || url.startsWith('/health') || url.startsWith('/internal')) {
+      if (url.startsWith('/api') || url.startsWith('/admin') || url.startsWith('/mcp') || url.startsWith('/auth') || url.startsWith('/ws') || url.startsWith('/health') || url.startsWith('/internal') || url.startsWith('/feeds')) {
         return reply.status(404).send({ error: 'Not Found' });
       }
       return reply.sendFile('index.html');
     });
   }
 
-  return { app, db, vault, services, invokeOpts, connectorRegistry, taskService, monitorService, actionService, comparisonService, verifier, extensionService, mcpController };
+  return { app, db, vault, domainService, domainApplication, services, invokeOpts, connectorRegistry, taskService, monitorService, actionService, comparisonService, verifier, extensionService, mcpController };
   } catch (error) {
     // Registration failures may happen after the private broker has started.
     // Drain route-owned sessions/listeners before releasing the DB owner.

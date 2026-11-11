@@ -31,8 +31,8 @@ const code = (secret: string) => totpAt(secret, Math.floor(Date.now() / 1000));
 const registration = (challenge: string, id = 'synthetic-key') => ({ id, response: { transports: ['internal'], clientDataJSON: Buffer.from(JSON.stringify({ type: 'webauthn.create', origin: 'http://localhost:3000', challenge })).toString('base64url') } });
 const assertion = (challenge: string, id = 'synthetic-key') => ({ id, response: { clientDataJSON: Buffer.from(JSON.stringify({ type: 'webauthn.get', origin: 'http://localhost:3000', challenge })).toString('base64url') } });
 
-async function fixture() {
-  const app = Fastify(), db = new DbClient(':memory:'), auth = new AuthService({ db, vault: new Vault('55'.repeat(32)), rpID: 'localhost', rpName: 'Fixture', origin: 'http://localhost:3000' });
+async function fixture(requireMfa = true) {
+  const app = Fastify(), db = new DbClient(':memory:'), auth = new AuthService({ requireMfa, db, vault: new Vault('55'.repeat(32)), rpID: 'localhost', rpName: 'Fixture', origin: 'http://localhost:3000' });
   await registerAuthRoutes(app, { auth, db });
   app.addHook('onRequest', createAdminGate(auth));
   app.get('/admin/private', async () => ({ private: 'fixture-admin-data' }));
@@ -75,6 +75,28 @@ async function fixture() {
 }
 
 describe('MFA management and recovery through real routes', () => {
+  it('allows password-only local use when MFA enforcement is explicitly disabled, including an enrolled account', async () => {
+    const f = await fixture(false);
+    const secret = await f.enableTotp();
+    expect((await f.post('/admin/sensitive')).statusCode).toBe(200);
+    const login = await f.post('/auth/login', { username: 'admin', password });
+    expect(login.statusCode).toBe(200);
+    const cookie = `og_session=${login.cookies.find(c => c.name === 'og_session')!.value}`;
+    const status = await f.app.inject({ url: '/auth/status', headers: { cookie } });
+    expect(status.json()).toMatchObject({ authenticated: true, mfaRequired: false, totpEnabled: true, stepUp: true });
+    expect((await f.post('/admin/sensitive', undefined, cookie)).statusCode).toBe(200);
+    expect(await f.auth.stepUpMethod(cookie.split('=')[1]!)).toBeNull();
+    expect((await f.post('/auth/login', { username: 'admin', password: 'incorrect' })).statusCode).toBe(401);
+    expect((await f.app.inject({ method: 'POST', url: '/admin/sensitive' })).statusCode).toBe(401);
+    expect(await f.auth.hasStepUp('missing-session')).toBe(false);
+    // Switching deployment policy back on retains MFA enrollment and restores enforcement.
+    const strict = new AuthService({ db: f.db, vault: new Vault('55'.repeat(32)), rpID: 'localhost', rpName: 'Fixture', origin: 'http://localhost:3000', requireMfa: true });
+    await expect(strict.loginWithPassword('admin', password)).rejects.toMatchObject({ code: 'TOTP_REQUIRED' });
+    expect(await strict.hasStepUp(cookie.split('=')[1]!)).toBe(false);
+    await expect(strict.loginWithPassword('admin', password, code(secret))).resolves.toHaveProperty('sessionId');
+    expect((await f.post('/auth/totp/disable', undefined, cookie)).statusCode).toBe(200);
+  });
+
   it('ignores the development auth bypass in production', async () => {
     const { app } = await fixture();
     vi.stubEnv('NODE_ENV', 'production'); vi.stubEnv('DEV_SKIP_AUTH', '1');

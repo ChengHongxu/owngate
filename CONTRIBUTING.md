@@ -2,6 +2,10 @@
 
 欢迎修复问题、完善连接器和改善文档。当前处于开发阶段，修改应围绕实际产品路径，及时移除废弃实现；不为已经删除的试验功能保留兼容入口。
 
+## 工作原则
+
+开发前先阅读 [OwnGate 工作原则](AGENTS.md)。连接是统一的上游入口；ChatGPT 等平台均为普通连接。所有功能须通过统一连接机制和能力声明表达，不为某个平台或某类连接设置专属核心逻辑、管理流程或 API/MCP/CLI 入口。平台差异仅由连接器或运行时适配器实现。
+
 ## 准备环境
 
 需要 Node.js 24+ 和 pnpm 11，锁定版本见 [package.json](package.json)。克隆仓库后执行：
@@ -77,3 +81,5 @@ pnpm test
 用户步骤放在指南，协议字段放在参考，设计理由放在解释。更新功能时同步修改对应文档，并从[文档导航](docs/README.md)提供入口；不要建立没有内容的分类目录。
 
 版本维护者可按[发布指南](docs/guides/releases.md)推送版本 tag，自动构建镜像并生成部署包。
+
+开发新的数据源、资产或对话连接器，请从[契约 v2 开发指南](docs/guides/develop-domain-connectors.md)开始。可运行最小模块在 `connectors/reference`，故障与契约测试在 `apps/server/test/domains.test.ts`。

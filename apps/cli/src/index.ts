@@ -1,3 +1,4 @@
+import { gatewayCommands } from './commands/gateway.js'
 import { Command } from 'commander'
 import { createLoginCommand } from './commands/login.js'
 import { createConfigCommand } from './commands/config.js'
@@ -30,6 +31,7 @@ export function createProgram(forCatch = false): Command {
   program.addCommand(createConnCommand())
   program.addCommand(createCapCommand())
   program.addCommand(createQueryCommand())
+  for (const command of gatewayCommands()) program.addCommand(command)
   program.addCommand(createFeedCommand())
   program.addCommand(createTaskCommand())
   program.addCommand(createActionCommand())

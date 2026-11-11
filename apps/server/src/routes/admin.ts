@@ -38,7 +38,8 @@ function normalizeConfig(input: Record<string, unknown>, schema?: Record<string,
         if (field.required) throw new Error(`Missing configuration field: ${key}`);
         continue;
       }
-    } else if (field.type === 'boolean' && typeof value !== 'boolean') throw new Error(`${key} must be a boolean`);
+    } else if ((field.type === 'array' && !Array.isArray(value)) || (field.type === 'object' && (typeof value !== 'object' || value === null || Array.isArray(value)))) throw new Error(`${key} must be a ${field.type}`);
+    else if (field.type === 'boolean' && typeof value !== 'boolean') throw new Error(`${key} must be a boolean`);
     if (field.format === 'uri') {
       let parsed: URL;
       try { parsed = new URL(String(value)); } catch { throw new Error(`${key} must be a valid URL`); }
@@ -66,6 +67,8 @@ interface AdminDeps {
   verifier: ConnectionVerifier;
   audit: (entry: { action: string; target?: string; detail?: unknown; client_id?: string }) => void;
   cancelConnection?: (id: string) => Promise<unknown>;
+  grantScopes?: (connectorId: string) => string[];
+  isRuntimeConnector?: (id: string) => boolean;
   notifyChanged?: (clientId?: string) => Promise<void>;
 }
 
@@ -167,7 +170,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
       tags: [...new Set(request.body.tags ?? [])],
     };
     for (const cap of connectorRegistry.listCapabilities(conn.connector_id, conn)) {
-      capability_states[cap.id] = cap.kind === 'action' || cap.support.status === 'disabled' ? { status: 'disabled' }
+      capability_states[cap.id] = (cap.kind === 'action' && cap.execution?.mode !== 'durable') || cap.support.status === 'disabled' ? { status: 'disabled' }
         : cap.support.status === 'unsupported' ? { ...cap.support } : { status: 'unverified' };
     }
     await deps.db.createConnection({ id, connector_id: conn.connector_id, label: conn.label, config: conn.config, capability_states, scope: conn.scope!, tags: conn.tags! });
@@ -210,7 +213,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     try { config = normalizeConfig(request.body.config, manifest?.compiled.config); }
     catch (error) { return reply.status(400).send({ code: 'INVALID_PARAMS', error: (error as Error).message }); }
     // Changing a destination must not silently send existing credentials to it.
-    if (config['base_url'] !== conn.config['base_url']) {
+    if (config['base_url'] !== conn.config['base_url'] || config['endpoint'] !== conn.config['endpoint'] || JSON.stringify(config['allowed_endpoints']) !== JSON.stringify(conn.config['allowed_endpoints'])) {
       await deps.db.deleteCredentials(conn.id);
       connectorRegistry.clearCredentials(conn.id);
       deps.secrets.unregister(conn.id);
@@ -219,7 +222,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     conn.config = config;
     if (request.body.label !== undefined) conn.label = request.body.label;
     const states = Object.fromEntries(connectorRegistry.listCapabilities(conn.connector_id, conn).map((cap) => [cap.id,
-      cap.kind === 'action' || cap.support.status === 'disabled' || conn.capability_states[cap.id]?.status === 'disabled' ? { status: 'disabled' as const }
+      (cap.kind === 'action' && cap.execution?.mode !== 'durable') || cap.support.status === 'disabled' || conn.capability_states[cap.id]?.status === 'disabled' ? { status: 'disabled' as const }
         : cap.support.status === 'unsupported' || conn.capability_states[cap.id]?.status === 'unsupported' ? { status: 'unsupported' as const } : { status: 'unverified' as const }]));
     await persistStates(conn, states);
     await deps.invalidateCache();
@@ -316,6 +319,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
       .filter(([key]) => (manifest.compiled.auth?.fields?.[key] as { secret?: boolean } | undefined)?.secret !== false)
       .map(([, value]) => value));
 
+    if (deps.isRuntimeConnector?.(conn.connector_id)) return reply.send({ ok: true, verified: false, capability_states: conn.capability_states });
     return reply.send({ ok: true, ...(await verifyConnection(conn, userId)) });
   });
 
@@ -359,10 +363,15 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     return reply.status(201).send({ id, label: client.label, revoked: client.revoked, created_at: now, expires_at: client.expires_at, token }); // token shown once
   });
 
-  app.post<{ Params: { id: string } }>('/admin/clients/:id/revoke', async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: {stop_subscription_sync?: boolean} }>('/admin/clients/:id/revoke', async (request, reply) => {
     const client = clientMap.get(request.params.id);
     if (!client) return reply.status(404).send({ error: 'Not found' });
-    await deps.db.revokeClient(request.params.id);
+    if (request.body && (typeof request.body !== 'object' || Object.keys(request.body).some(k=>k!=='stop_subscription_sync') || (request.body.stop_subscription_sync !== undefined && typeof request.body.stop_subscription_sync !== 'boolean'))) return reply.code(400).send({error:'Invalid revocation options'});
+    await deps.db.rawTransaction([
+      {sql:'UPDATE clients SET revoked=1 WHERE id=?',params:[client.id],expectChanges:1},
+      {sql:'UPDATE og_feed_tokens SET revoked=1 WHERE owner=?',params:[client.id]},
+      ...(request.body?.stop_subscription_sync ? [{sql:'UPDATE og_subscription_delegations SET enabled=0 WHERE created_by=?',params:[client.id]}] : []),
+    ]);
     client.revoked = true;
     await deps.invalidateCache();
     await deps.audit({ action: 'client.revoked', target: client.id });
@@ -396,7 +405,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     const connection = connectionMap.get(connection_id);
     if (!connection) return reply.status(404).send({ error: 'Connection not found' });
     const allowed = connectorRegistry.listCapabilities(connection.connector_id, connection);
-    if (capabilities.some((id) => id !== '*' && !allowed.some((cap) => cap.id === id || (cap.kind === 'action' && id === `propose:${cap.id}`)))) return reply.status(400).send({ code: 'INVALID_PARAMS', error: '包含当前连接不存在或不可授权的能力' });
+    if (capabilities.some((id) => id !== '*' && !deps.grantScopes?.(connection.connector_id).includes(id) && !allowed.some((cap) => cap.id === id || (cap.kind === 'action' && id === `propose:${cap.id}`)))) return reply.status(400).send({ code: 'INVALID_PARAMS', error: '包含当前连接不存在或不可授权的能力' });
     const grant: Grant = { client_id, connection_id, capabilities, ...(visibility !== undefined ? { visibility } : {}) };
     await deps.db.upsertGrant({ client_id, connection_id, capabilities, ...(visibility !== undefined ? { visibility } : {}) });
     const existing = grantMap.get(client_id) ?? [];

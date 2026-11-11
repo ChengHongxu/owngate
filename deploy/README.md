@@ -80,3 +80,19 @@ Passkey 绑定在 RP ID 上，更换域名后需要重新注册。签发令牌�
 密码恢复、主密钥轮换与丢失后的凭据重置见[离线维护](../docs/guides/maintenance.md)。不要直接替换主密钥；已有数据库必须使用与它匹配的密钥。
 
 `deploy/.env`、`deploy/secrets`、数据库和浏览器 profile 不得提交。浏览器容器使用 `SYS_ADMIN` / `SYS_CHROOT` 支持 Chromium 沙箱，建议宿主磁盘加密并定期备份。
+
+## 本地调试的二次验证策略
+
+默认 `OWNGATE_REQUIRE_MFA=true`，密码登录遵循已绑定的 TOTP 策略，敏感操作要求 Passkey / TOTP 二次验证。
+本地调试可在 Compose 使用的 `.env` 中设置：
+
+```dotenv
+OWNGATE_REQUIRE_MFA=false
+```
+
+修改后重新创建 server 容器（源码部署使用 `docker compose -f deploy/docker-compose.yml up -d server`，发布包目录使用 `docker compose up -d server`）。
+关闭后仍须用户名、密码和有效登录会话，但登录和后台管理操作不再强制 MFA；不会删除已绑定的 TOTP 或 Passkey。
+重新设置 `true` 并重建容器后恢复校验。仅有登录会话不能冒充真实二次验证凭据，网站写操作审批仍需实际验证。
+
+直接运行源码时，将相同变量传给 server 进程，例如 `OWNGATE_REQUIRE_MFA=false pnpm --filter @owngate/server dev`。
+此开关由服务端启动时读取，不能通过浏览器或客户端修改；正式部署建议保持 `true`。
