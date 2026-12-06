@@ -1,7 +1,7 @@
 // Drizzle schema definitions for all tables (design doc §14).
 // All tables live in one SQLite file, accessed via a single worker_thread (D2).
 
-import { sqliteTable, text, integer, primaryKey } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 
 // ── 连接器与连接 ──────────────────────────────────────────
@@ -91,6 +91,7 @@ export const task_events = sqliteTable('task_events', {
   task_id: text('task_id').notNull().references(() => tasks.id, { onDelete: 'cascade' }),
   event: text('event').notNull(), // created|started|progress|finished|cancelled|error
   detail: text('detail', { mode: 'json' }),
+  source_ciphertext: text('source_ciphertext'),
   at: text('at').notNull().default(sql`(datetime('now'))`),
 });
 
@@ -124,26 +125,6 @@ export const results_cache = sqliteTable('results_cache', {
   auth_tag: text('auth_tag').notNull(),
   cached_at: text('cached_at').notNull().default(sql`(datetime('now'))`),
   expires_at: text('expires_at').notNull(),
-});
-
-// ── 监控与通知 ────────────────────────────────────────────
-
-export const monitors = sqliteTable('monitors', {
-  id: text('id').primaryKey(),
-  connection_id: text('connection_id').notNull(),
-  capability_id: text('capability_id').notNull(),
-  cron: text('cron').notNull(),
-  condition: text('condition').notNull(), // expression DSL
-  channel_id: text('channel_id').notNull().references(() => notification_channels.id),
-  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
-  created_at: text('created_at').notNull().default(sql`(datetime('now'))`),
-});
-
-export const notification_channels = sqliteTable('notification_channels', {
-  id: text('id').primaryKey(),
-  type: text('type').notNull(), // smtp
-  config: text('config', { mode: 'json' }).notNull(),
-  created_at: text('created_at').notNull().default(sql`(datetime('now'))`),
 });
 
 // ── 审计日志（哈希链，只追加）────────────────────────────
@@ -193,20 +174,3 @@ export const login_sessions = sqliteTable('login_sessions', {
   created_at: text('created_at').notNull().default(sql`(datetime('now'))`),
   expires_at: text('expires_at').notNull(),
 });
-
-// ── newapi 渠道与上游连接对应关系 ─────────────────────────
-
-export const channel_upstream_links = sqliteTable('channel_upstream_links', {
-  connection_id: text('connection_id').notNull().references(() => connections.id, { onDelete: 'cascade' }),
-  channel_id: text('channel_id').notNull(),
-  upstream_connection_id: text('upstream_connection_id').notNull().references(() => connections.id, { onDelete: 'cascade' }),
-  created_at: text('created_at').notNull().default(sql`(datetime('now'))`),
-});
-
-export const comparison_links = sqliteTable('comparison_links', {
-  connection_id: text('connection_id').notNull().references(() => connections.id, { onDelete: 'cascade' }),
-  view_id: text('view_id').notNull(),
-  item_id: text('item_id').notNull(),
-  target_connection_id: text('target_connection_id').notNull().references(() => connections.id, { onDelete: 'cascade' }),
-  created_at: text('created_at').notNull().default(sql`(datetime('now'))`),
-}, table => [primaryKey({ columns: [table.connection_id, table.view_id, table.item_id] })]);

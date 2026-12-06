@@ -47,6 +47,18 @@ describe('connector form values', () => {
     expect(parseFields(fields, { mode: 'safe', name: 'abcd' })).toEqual({ mode: 'safe', name: 'abcd' })
   })
 
+  it('keeps nested schema requiredness separate from configuration form requiredness', () => {
+    const fields = configFields({
+      settings: { type: 'object', required: ['region'], 'x-form-required': true },
+      optional: { type: 'object', required: ['name'], 'x-form-required': false },
+      legacy: { type: 'string', required: true },
+    })
+    expect(fields.map(field => field.required)).toEqual([true, false, true])
+    expect(fields[0]!.schema.required).toEqual(['region'])
+    expect(() => parseFields(fields, { legacy: 'value' })).toThrow('请填写settings')
+    expect(parseFields(fields, { settings: '{"region":"east"}', legacy: 'value' })).toEqual({ settings: { region: 'east' }, legacy: 'value' })
+  })
+
   it('uses capability root required metadata and parses structured inputs', () => {
     const fields = inputFields({
       type: 'object',

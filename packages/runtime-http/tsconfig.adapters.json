@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "rootDir": "./adapters", "outDir": "../../connectors" },
+  "compilerOptions": { "rootDir": "./adapters", "outDir": "./dist/adapters" },
   "include": ["adapters/**/*.mts"]
 }

@@ -9,7 +9,8 @@ export interface FieldSchema {
   default?: unknown
   enum?: unknown[]
   'x-enum-labels'?: Record<string, string>
-  required?: boolean
+  required?: boolean | string[]
+  'x-form-required'?: boolean
   format?: string
   minimum?: number
   maximum?: number
@@ -30,7 +31,7 @@ function record(value: unknown): Record<string, unknown> {
 export function configFields(schema: Record<string, unknown> = {}): FormField[] {
   return Object.entries(schema).map(([name, value]) => {
     const field = record(value) as FieldSchema
-    return { name, schema: field, required: field.required === true }
+    return { name, schema: field, required: field['x-form-required'] ?? (field.required === true) }
   })
 }
 

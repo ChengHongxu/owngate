@@ -5,6 +5,7 @@ import {
 } from './subscriptions.js';
 import {
   isClientExpired,
+  type InvokeServices,
   type AuthStore,
   type ConnectionStore,
 } from '@owngate/core';
@@ -16,15 +17,41 @@ export function resourceAuthorization(
   auth: AuthStore,
   connections: ConnectionStore,
   registry?: import('./contract.js').DomainRegistry,
+  capabilities?: InvokeServices['capabilities'],
+  catalog?: Pick<import('../registry.js').ConnectorRegistry, 'getExecutionBinding'>,
 ) {
   return async (
     clientId: string,
     connectionId: string,
     resourceId: string,
     right: string,
+    admission = false,
   ) => {
-    if (resourceId !== '*') {
-      const row = await store.resource(resourceId);
+    const row = resourceId === '*' ? undefined : await store.resource(resourceId);
+    if (row && row.connection_id !== connectionId)
+      throw new DomainError('RESOURCE_FORBIDDEN', 403);
+    if (right.startsWith('execute:') && capabilities) {
+      const connection = connections.get(connectionId);
+      const operationId = right.slice(8);
+      const operation = registry?.list().find(definition => definition.id === (row?.connector_id ?? connection?.connector_id))?.operations.find(op => op.id === operationId);
+      // A bridge's operation ID is local orchestration, not upstream authority.
+      const capabilityId = operation?.runtime === 'managed-query' && row
+        ? store.data(row).config['capability_id'] : operationId;
+      const capability = connection && typeof capabilityId === 'string'
+        ? capabilities.get(connection.connector_id, capabilityId) : undefined;
+      if (connection && catalog && operation && !['managed-query', 'managed-feed'].includes(operation.runtime)) {
+        const target = catalog.getExecutionBinding(connection.connector_id, operationId);
+        if (target?.kind !== 'domain' || target.definition_id !== connection.connector_id || target.operation_id !== operationId)
+          throw new DomainError('CAPABILITY_FORBIDDEN', 403);
+      }
+      if (connection && capability && (capabilities.permits?.(connection.connector_id, capability.id) === false ||
+          ['disabled', 'unsupported'].includes(capability.support.status) ||
+          ['disabled', 'unsupported'].includes(connection.capability_states[capability.id]?.status ?? '')))
+        throw new DomainError('CAPABILITY_FORBIDDEN', 403);
+      if (admission && capability && capability.approval !== 'never')
+        throw new DomainError('APPROVAL_REQUIRED', 403);
+    }
+    if (row) {
       if (row.connection_id !== connectionId)
         throw new DomainError('RESOURCE_FORBIDDEN', 403);
       if (row.kind === 'subscription')
@@ -67,23 +94,18 @@ export function resourceAuthorization(
       (grant.capabilities.includes(op.id) ||
         (op.effect === 'read' && grant.capabilities.includes('*')));
     const control = [
-      'history',
       'events',
-      'attachments',
       'subscribe',
       'manage',
     ].includes(right)
       ? right
       : right === 'create:subscription' || right === 'create:source'
         ? 'subscribe'
-        : right === 'create:attachment'
-          ? 'attachments'
-          : undefined;
+        : undefined;
     let kind = right.startsWith('create:') ? right.slice(7) : undefined;
     let operation: string | undefined;
-    let connector: string | undefined;
-    if (resourceId !== '*') {
-      const row = await store.resource(resourceId);
+    let connector = connection.connector_id;
+    if (row) {
       if (row.owner !== clientId || row.connection_id !== connectionId)
         throw new DomainError('RESOURCE_FORBIDDEN', 403);
       kind = row.kind;
@@ -112,13 +134,11 @@ export function resourceAuthorization(
         ? 'query'
         : kind === 'source' || kind === 'subscription'
           ? 'sync'
-          : kind === 'conversation' || kind === 'attachment'
-            ? 'conversation'
-            : undefined;
+          : undefined;
     if (
       !definitions.some(
         (d) =>
-          (!connector || connector === d.id) &&
+          connector === d.id &&
           d.operations.some(
             (op) =>
               (!domain || op.domain === domain) &&

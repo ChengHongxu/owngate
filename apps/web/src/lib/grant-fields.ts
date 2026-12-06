@@ -17,7 +17,7 @@ export interface GrantFieldAnalysis {
 type FieldCapability = Pick<Capability, 'id' | 'title' | 'output'>
 type Schema = Record<string, unknown>
 
-const LABELS: Record<GrantFieldKey, string> = { pii: '个人信息', financial: '财务数据', content: '网站内容' }
+const LABELS: Record<GrantFieldKey, string> = { pii: '个人信息', financial: '财务数据', content: '内容数据' }
 const ORDER: GrantFieldKey[] = ['pii', 'financial', 'content']
 const SECRET_KEY = /^(?:password|passwd|secret|token|.*_token|.*_secret|api[_-]?key|authorization|cookie|set-cookie)$/i
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor'])

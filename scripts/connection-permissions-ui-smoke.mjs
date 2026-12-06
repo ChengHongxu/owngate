@@ -42,7 +42,7 @@ try {
   }
   const visibility = { pii: true, financial: false, content: true };
   await post('/admin/grants', { client_id: client.id, connection_id: connections.bilibili.id, capabilities: ['*', 'gateway.events', 'gateway.subscribe'], visibility });
-  await post('/admin/grants', { client_id: client.id, connection_id: connections.chatgpt.id, capabilities: ['send', 'gateway.history'], visibility });
+  await post('/admin/grants', { client_id: client.id, connection_id: connections.chatgpt.id, capabilities: ['conversations.list', 'conversation.detail'], visibility });
   const edit = async id => {
     await page.goto(`${origin}/clients?connection_id=${connections[id].id}`);
     const card = page.locator(`[data-grant-connection-id="${connections[id].id}"]`);
@@ -73,15 +73,15 @@ try {
   assert.deepEqual(grant.visibility, visibility);
   checks.push('Editing local rights preserves wildcard query grants and saved field visibility');
   card = await edit('chatgpt');
-  assert(await card.getByRole('checkbox', { name: '发送消息', exact: true }).isChecked());
-  assert(await card.getByRole('checkbox', { name: '读取会话历史', exact: true }).isChecked());
-  assert.equal(await card.getByRole('checkbox', { name: '创建 RSS/Atom 订阅', exact: true }).count(), 0);
+  assert(await card.getByRole('checkbox', { name: '历史对话列表', exact: true }).isChecked());
+  assert(await card.getByRole('checkbox', { name: '历史对话正文', exact: true }).isChecked());
+  assert.equal(await card.getByRole('checkbox', { name: '创建 RSS/Atom 订阅', exact: true }).count(), 1);
   await card.getByRole('checkbox', { name: '读取任务事件', exact: true }).check();
   await card.screenshot({ path: join(out, '02-chatgpt-desktop.png') });
   await card.getByRole('button', { name: '保存授权', exact: true }).click();
   await card.getByText('权限已保存', { exact: true }).waitFor();
-  assert.deepEqual(new Set((await readGrant('chatgpt')).capabilities), new Set(['send', 'gateway.history', 'gateway.events']));
-  checks.push('Durable action stays explicitly authorized while local rights change');
+  assert.deepEqual(new Set((await readGrant('chatgpt')).capabilities), new Set(['conversations.list', 'conversation.detail', 'gateway.events']));
+  checks.push('Read-only browser archive connector shares the unified grant and subscription form');
   card = await edit('newapi');
   assert.equal(await card.getByText('后台执行与数据访问', { exact: true }).count(), 0);
   await card.getByRole('button', { name: '全选查询', exact: true }).click();

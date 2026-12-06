@@ -1,0 +1,297 @@
+# Browser queries remain unverified until tested against this connection.
+connector: chatgpt
+version: 2.0.1
+title: ChatGPT
+access: browser
+config:
+  egress_strict:
+    type: boolean
+    default: true
+    label: 仅允许站点域名
+    help: 自动执行与探活默认仅允许清单域名；人工远程登录不受限，内网地址始终禁止
+login:
+  url: https://chatgpt.com/
+  success_when:
+    any:
+    - cookie:
+        name: __Secure-next-auth.session-token
+        domain: .chatgpt.com
+    - cookie:
+        name: __Secure-authjs.session-token
+        domain: .chatgpt.com
+    # Auth.js splits large session cookies into numbered chunks.
+    - cookie:
+        name: __Secure-next-auth.session-token.0
+        domain: .chatgpt.com
+    - cookie:
+        name: __Secure-authjs.session-token.0
+        domain: .chatgpt.com
+  whoami: account.profile
+  allowed_domains:
+  - chatgpt.com
+  - openai.com
+  - oaistatic.com
+  - oaiusercontent.com
+capabilities:
+- id: account.profile
+  kind: query
+  effect: read
+  cache:
+    ttl: 3600
+  title: 账号资料
+  description: 只读截获当前已登录 ChatGPT 网页会话的账号信息，用于登录态核验
+  request:
+    method: ADAPTER
+    path: /account/profile
+  presentation:
+    type: stats
+    fields:
+    - { path: name, label: 名称 }
+    - { path: email, label: 邮箱 }
+    - { path: uid, label: 账户 ID }
+  output:
+    uid:
+      from: $.uid
+      type: string
+      unit: ''
+      scope: account
+      sensitivity: pii
+    name:
+      from: $.name
+      type: string
+      unit: ''
+      scope: account
+      sensitivity: pii
+      schema:
+        type: [string, 'null']
+        x-untrusted: true
+    email:
+      from: $.email
+      type: string
+      unit: ''
+      scope: account
+      sensitivity: pii
+      schema:
+        type: [string, 'null']
+        x-untrusted: true
+  data_time:
+    now: true
+
+- id: conversations.list
+  kind: query
+  effect: read
+  cache:
+    ttl: 300
+  title: 历史对话列表
+  description: 只读截获 ChatGPT 网页端个人历史对话列表，支持能力级增量订阅与归档检索
+  input:
+    type: object
+    additionalProperties: false
+    properties:
+      limit:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 28
+        title: 条目数
+      include_archived:
+        type: boolean
+        default: false
+        title: 包含已归档对话
+  request:
+    method: ADAPTER
+    path: /conversations
+  subscribable: { format: feed-item/v1 }
+  presentation: { type: feed, items: $.items, max_rows: 10 }
+  output:
+    items:
+      from: $.items
+      type: array
+      scope: account
+      sensitivity: content
+      schema:
+        type: array
+        items:
+          type: object
+          additionalProperties: false
+          required:
+          - platform
+          - id
+          - url
+          - kind
+          - author
+          - media
+          - published_at
+          - metrics
+          properties:
+            platform:
+              type: string
+              x-sensitivity: content
+            id:
+              type: string
+              x-sensitivity: content
+            url:
+              type: string
+              format: uri
+              x-sensitivity: content
+              x-untrusted: true
+            kind:
+              type: string
+              enum: [video, note, answer, article, post]
+              x-sensitivity: content
+            author:
+              type: object
+              additionalProperties: false
+              required: [id, name]
+              properties:
+                id:
+                  type: [string, 'null']
+                  x-sensitivity: pii
+                name:
+                  type: [string, 'null']
+                  x-sensitivity: pii
+                  x-untrusted: true
+            title:
+              type: string
+              x-sensitivity: content
+              x-untrusted: true
+            text:
+              type: string
+              x-sensitivity: content
+              x-untrusted: true
+            media:
+              type: array
+              x-sensitivity: content
+              items:
+                type: object
+                additionalProperties: false
+                required: [type, url]
+                properties:
+                  type:
+                    type: string
+                    enum: [image, video]
+                  url:
+                    type: string
+                    format: uri
+                    x-untrusted: true
+            published_at:
+              type: [string, 'null']
+              format: date-time
+              x-sensitivity: content
+            metrics:
+              type: object
+              additionalProperties: false
+              properties:
+                likes: { type: number, minimum: 0, x-unit: count, x-sensitivity: content }
+                comments: { type: number, minimum: 0, x-unit: count, x-sensitivity: content }
+                shares: { type: number, minimum: 0, x-unit: count, x-sensitivity: content }
+                views: { type: number, minimum: 0, x-unit: count, x-sensitivity: content }
+    total:
+      from: $.total
+      type: integer
+      unit: conversations
+      scope: account
+      sensitivity: content
+    next_cursor:
+      from: $.next_cursor
+      type: string
+      scope: account
+      sensitivity: content
+    has_more:
+      from: $.has_more
+      type: boolean
+      scope: account
+      sensitivity: content
+  data_time:
+    now: true
+
+- id: conversation.detail
+  kind: query
+  effect: read
+  cache:
+    ttl: 300
+  title: 历史对话正文
+  description: 按对话 ID 只读截获并导出 ChatGPT 历史对话的主分支消息记录
+  input:
+    type: object
+    required: [conversation_id]
+    additionalProperties: false
+    properties:
+      conversation_id:
+        type: string
+        pattern: '^[a-zA-Z0-9][a-zA-Z0-9-]{0,127}$'
+        title: 对话 ID
+  request:
+    method: ADAPTER
+    path: /conversation/detail
+  presentation:
+    type: list
+    items: $.messages
+    max_rows: 20
+  output:
+    id:
+      from: $.id
+      type: string
+      scope: account
+      sensitivity: content
+    title:
+      from: $.title
+      type: string
+      scope: account
+      sensitivity: content
+      schema:
+        type: [string, 'null']
+        x-sensitivity: content
+        x-untrusted: true
+    url:
+      from: $.url
+      type: string
+      scope: account
+      sensitivity: content
+      schema:
+        type: string
+        format: uri
+        x-sensitivity: content
+        x-untrusted: true
+    create_time:
+      from: $.create_time
+      type: string
+      scope: account
+      sensitivity: content
+    update_time:
+      from: $.update_time
+      type: string
+      scope: account
+      sensitivity: content
+    messages:
+      from: $.messages
+      type: array
+      scope: account
+      sensitivity: content
+      schema:
+        type: array
+        items:
+          type: object
+          additionalProperties: false
+          required: [id, role, text]
+          properties:
+            id:
+              type: string
+              x-sensitivity: content
+            role:
+              type: string
+              enum: [user, assistant, system, tool]
+              x-sensitivity: content
+            text:
+              type: string
+              x-sensitivity: content
+              x-untrusted: true
+            created_at:
+              type: [string, 'null']
+              format: date-time
+              x-sensitivity: content
+            model:
+              type: [string, 'null']
+              x-sensitivity: content
+  data_time:
+    now: true

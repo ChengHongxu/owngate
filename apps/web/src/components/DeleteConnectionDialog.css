@@ -1,0 +1,36 @@
+.delete-connection-body {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.delete-connection-impact {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--error) 28%, var(--border));
+  border-radius: 8px;
+  background: var(--error-bg);
+}
+
+.delete-connection-impact-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--error);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.delete-connection-impact ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.connection-danger-action {
+  flex: 0 0 auto;
+}

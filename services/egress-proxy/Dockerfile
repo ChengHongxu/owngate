@@ -4,6 +4,7 @@ WORKDIR /proxy
 
 COPY services/egress-proxy/package.json .
 COPY services/egress-proxy/src/ ./src/
+COPY packages/network-policy/ ./node_modules/@owngate/network-policy/
 
 EXPOSE 3128
 

@@ -2,11 +2,39 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserContext } from 'playwright'
 import { BrowserDiagnostics } from '../src/diagnostics.js'
 import { classifyError, DeadlineExceededError, withDeadline } from '../src/errors.js'
-import { captureSocial } from '../src/social/capture.js'
+import { captureSocial, sites } from './social-sites.js'
 
 afterEach(() => { vi.useRealTimers() })
 
 describe('social capture deadline diagnostics', () => {
+  it('captures an unrelated reviewed site through its declared policies', async () => {
+    let receive!: (response: unknown) => void
+    const locator = { first() { return this }, isVisible: async () => false, innerText: async () => '' }
+    const page = {
+      url: () => 'about:blank', locator: () => locator,
+      on: vi.fn((_event, handler) => { receive = handler }), off: vi.fn(), close: vi.fn(async () => {}),
+      goto: vi.fn(async () => {
+        receive({ status: () => 200, headers: () => ({}), body: async () => Buffer.from('{"account":"reader-1"}') })
+        return null
+      }),
+    }
+    const site = {
+      capabilities: ['account.profile'], origin: 'https://library.example/', cookies: ['library_session'], defaultSource: 'recommended',
+      destination: vi.fn(() => 'https://library.example/account'),
+      endpoint: vi.fn(() => true), failure: vi.fn(() => null), expectation: () => 'expected library account',
+      normalizeFeed: vi.fn(() => { throw new Error('unexpected feed') }),
+      normalizeProfile: vi.fn((body: unknown) => ({ data: { uid: (body as { account: string }).account }, fields: {} })),
+    }
+    const context = { pages: () => [], newPage: async () => page } as unknown as BrowserContext
+    const result = await captureSocial(context, site, 'account.profile', {}, 1000)
+    expect(result).toEqual({ status: 'ok', data: { uid: 'reader-1' }, fields: {} })
+    expect(page.goto).toHaveBeenCalledWith('https://library.example/account', expect.any(Object))
+    expect(site.endpoint).toHaveBeenCalledWith('account.profile', 'recommended', expect.any(Object), undefined)
+    expect(site.failure).toHaveBeenCalledWith({ account: 'reader-1' }, 200)
+    expect(site.normalizeProfile).toHaveBeenCalledWith({ account: 'reader-1' })
+    expect(page.off).toHaveBeenCalledWith('response', receive)
+    expect(page.close).toHaveBeenCalledOnce()
+  })
   it('keeps the deadline cause when closing the page immediately rejects navigation, and still cleans up', async () => {
     vi.useFakeTimers()
     let rejectNavigation: ((reason: Error) => void) | undefined
@@ -41,7 +69,7 @@ describe('social capture deadline diagnostics', () => {
       try {
         await withDeadline(100, currentSignal => {
           signal = currentSignal
-          capture = captureSocial(context, 'bilibili', 'history.list', { limit: 1 }, 100, currentSignal, { maxScrolls: 0 }, diagnostics)
+          capture = captureSocial(context, sites.bilibili, 'history.list', { limit: 1 }, 100, currentSignal, { maxScrolls: 0 }, diagnostics)
           return capture
         })
         throw new Error('Expected the navigation to reach its deadline')

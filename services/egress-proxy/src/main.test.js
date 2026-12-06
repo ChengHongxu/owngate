@@ -258,6 +258,50 @@ test('resolveAndCheck fails closed on resolver errors and junk answers', async (
   assert.equal(junk.allowed, false)
 })
 
+test('resolveAndCheck rejects partial DNS failures and malformed family answers', async () => {
+  for (const code of ['ETIMEOUT', 'ESERVFAIL', 'EREFUSED']) {
+    for (const failedFamily of [4, 6]) {
+      const resolver = {
+        resolve4: async () => {
+          if (failedFamily === 4) throw Object.assign(new Error(code), { code })
+          return ['8.8.8.8']
+        },
+        resolve6: async () => {
+          if (failedFamily === 6) throw Object.assign(new Error(code), { code })
+          return ['2606:4700::1111']
+        },
+      }
+      assert.equal((await resolveAndCheck('partial.example', resolver)).allowed, false, `${code}/${failedFamily}`)
+    }
+  }
+  for (const resolver of [
+    { resolve4: async () => ['2606:4700::1111'], resolve6: async () => [] },
+    { resolve4: async () => [], resolve6: async () => ['8.8.8.8'] },
+    { resolve4: async () => ['8.8.8.8'], resolve6: async () => null },
+    { resolve4: async () => [' 8.8.8.8 '], resolve6: async () => [] },
+    { resolve4: async () => [], resolve6: async () => ['2606:4700::1111%eth0'] },
+  ]) assert.equal((await resolveAndCheck('malformed.example', resolver)).allowed, false)
+})
+
+test('resolveAndCheck blocks Fake-IP 198.18.0.0/15 by default and allows only eligible resolved domains when opted in', async () => {
+  const fakeIpAnswer = fakeResolver({ a: ['198.18.0.128'] })
+  const denied = await resolveAndCheck('passport.bilibili.com', fakeIpAnswer, { allowFakeIp: false })
+  assert.equal(denied.allowed, false)
+  assert.equal(denied.ip, '198.18.0.128')
+  assert.match(denied.reason, /EGRESS_ALLOW_FAKE_IP/)
+
+  const allowed = await resolveAndCheck('passport.bilibili.com', fakeIpAnswer, { allowFakeIp: true })
+  assert.deepEqual(allowed, { allowed: true, ip: '198.18.0.128' })
+
+  // Numeric IP literals, internal/cloud metadata domains, and mixed private answers stay blocked even with allowFakeIp.
+  assert.equal((await resolveAndCheck('198.18.0.128', fakeIpAnswer, { allowFakeIp: true })).allowed, false)
+  assert.equal((await resolveAndCheck('metadata.google.internal', fakeIpAnswer, { allowFakeIp: true })).allowed, false)
+  assert.equal((await resolveAndCheck('host.docker.internal', fakeIpAnswer, { allowFakeIp: true })).allowed, false)
+  assert.equal((await resolveAndCheck('nas.local', fakeIpAnswer, { allowFakeIp: true })).allowed, false)
+  assert.equal((await resolveAndCheck('localhost', fakeIpAnswer, { allowFakeIp: true })).allowed, false)
+  assert.equal((await resolveAndCheck('mixed.bilibili.com', fakeResolver({ a: ['198.18.0.128', '127.0.0.1'] }), { allowFakeIp: true })).allowed, false)
+})
+
 // ── Header sanitizing ─────────────────────────────────────────────────────
 
 test('sanitizeHeaders keeps framing fields even when Connection lists them', () => {

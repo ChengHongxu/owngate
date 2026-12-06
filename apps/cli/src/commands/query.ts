@@ -1,13 +1,13 @@
-import { waitForOperation } from './gateway.js'
 import { Command } from 'commander'
 import pc from 'picocolors'
 import { apiCall, ApiError } from '../http.js'
-import { EXIT_CODE, USAGE_EXIT_CODE } from '@owngate/core'
+import { EXIT_CODE, USAGE_EXIT_CODE, taskTicketSchema } from '@owngate/core'
 import type { ResultEnvelope, Task } from '@owngate/core'
 import { durationMs, waitForTask, taskExitCode } from './task.js'
 import { reportCapabilityError, reportCliFailure } from '../diagnostics.js'
 import { resolveConnection } from '../connections.js'
 import { CliUsageError } from '../errors.js'
+import { parseJsonInput } from '../json-input.js'
 
 function isEnvelope(value: unknown): value is ResultEnvelope {
   if (typeof value !== 'object' || value === null) return false
@@ -19,20 +19,18 @@ function exitCode(envelope: ResultEnvelope): number {
   return envelope.error?.code === 'INVALID_PARAMS' ? USAGE_EXIT_CODE : EXIT_CODE[envelope.status]
 }
 
-function taskTicket(value: unknown): { status: 'pending'; task_id: string } | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
-  const body = value as Record<string, unknown>
-  return body['status'] === 'pending' && typeof body['task_id'] === 'string' && body['task_id'] !== ''
-    ? { status: 'pending', task_id: body['task_id'] } : undefined
+function taskTicket(value: unknown) {
+  const parsed = taskTicketSchema.safeParse(value)
+  return parsed.success ? parsed.data : undefined
 }
 
 export function createQueryCommand(): Command {
   return new Command('query')
   .description('查询能力；设置默认连接后只需填写能力名称')
   .argument('[connection-or-capability]', '连接名称或 ID；省略连接时填写能力名称')
-  .argument('[capability]', '能力名称，例如 account.balance')
+  .argument('[capability]', '能力 ID，通过 owngate cap ls 查看')
   .option('-p, --param <k=v>', '输入参数，可重复；数字、布尔值等按 JSON 类型解析', (value, previous: string[]) => [...previous, value], [] as string[])
-  .option('--input <json>', '以 JSON 对象提供输入参数；--param 可覆盖其中的字段')
+  .option('--input <json>', '能力 JSON 输入；对象输入可用 --param 覆盖字段')
   .option('-j, --json', '输出完整 JSON 结果（非终端默认）')
   .option('--no-cache', '跳过缓存')
   .option('--all', '查询全部获准个人连接，与显式连接、--tag 互斥')
@@ -40,30 +38,37 @@ export function createQueryCommand(): Command {
   .option('--async', '提交单连接任务后立即返回')
   .option('--wait <duration>', '长任务最多等待多久，例如 30s、2m', '30s')
   .option('-v, --verbose', '在 stderr 显示技术诊断')
-  .addHelpText('after', '\n示例：\n  owngate query AFF account.balance\n  owngate query account.balance             # 使用默认连接\n  owngate query feed.list -p limit=10\n  owngate query account.balance --all --json\n  owngate cap show AFF account.balance      # 查看参数\n')
+  .addHelpText('after', '\n示例：\n  owngate query <connection-id> <capability-id>\n  owngate query <capability-id>                     # 使用默认连接\n  owngate query <capability-id> -p limit=10\n  owngate query <capability-id> --all --json\n  owngate cap show <connection-id> <capability-id>  # 查看参数\n')
   .action(async (connectionId: string | undefined, capabilityId: string | undefined, options: { param: string[]; input?: string; json: boolean; cache: boolean; all?: boolean; tag?: string; async?: boolean; wait: string; verbose?: boolean }) => {
-    let input: Record<string, unknown> = Object.create(null) as Record<string, unknown>
+    let input: unknown = Object.create(null) as Record<string, unknown>
     let waitMs: number
     try {
       waitMs = durationMs(options.wait)
-      if (options.all && options.tag !== undefined) throw new CliUsageError('--all 和 --tag 不能同时使用。', '选择其中一种查询范围，例如 owngate query account.balance --all。')
-      if ((options.all || options.tag !== undefined) && capabilityId !== undefined) throw new CliUsageError('批量查询不能同时指定连接。', '只填写能力，例如 owngate query account.balance --all。')
+      if (options.all && options.tag !== undefined) throw new CliUsageError('--all 和 --tag 不能同时使用。', '选择其中一种查询范围，例如 owngate query <capability-id> --all。')
+      if ((options.all || options.tag !== undefined) && capabilityId !== undefined) throw new CliUsageError('批量查询不能同时指定连接。', '只填写能力，例如 owngate query <capability-id> --all。')
       if (capabilityId === undefined) { capabilityId = connectionId; connectionId = undefined }
       if (!capabilityId?.trim()) throw new CliUsageError('请指定要查询的能力。', '运行 owngate cap ls 查看能力，或用 owngate query --help 查看示例。')
-      if (options.tag !== undefined && !options.tag.trim()) throw new CliUsageError('标签不能为空。', '填写标签名称，例如 owngate query account.balance --tag work。')
+      if (options.tag !== undefined && !options.tag.trim()) throw new CliUsageError('标签不能为空。', '填写标签名称，例如 owngate query <capability-id> --tag <tag>。')
       if (options.async && (options.all || options.tag !== undefined)) throw new CliUsageError('--async 只支持单个连接。', '指定连接名称，或先用 owngate conn use 设置默认连接。')
       if (options.input !== undefined) {
-        const parsed = JSON.parse(options.input) as unknown
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new CliUsageError('--input 必须是 JSON 对象。', '例如 --input \'{"limit":10}\'；用 owngate cap show 查看参数。')
-        Object.assign(input, parsed)
+        const parsed = parseJsonInput(options.input)
+        input = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+          ? Object.assign(Object.create(null) as Record<string, unknown>, parsed) : parsed
       }
+      if (options.param.length && (typeof input !== 'object' || input === null || Array.isArray(input)))
+        throw new CliUsageError('--param 要求对象输入。', '提供 JSON 对象，或移除字段覆盖选项。')
+      const fields = input as Record<string, unknown>
       for (const param of options.param) {
         const eq = param.indexOf('=')
         if (eq <= 0) throw new CliUsageError('--param 的格式应为 参数名=值。', '例如 -p limit=10；用 owngate cap show 查看参数。')
         const raw = param.slice(eq + 1)
         let value: unknown = raw
-        try { value = JSON.parse(raw) } catch { /* A plain string is also a valid CLI parameter. */ }
-        input[param.slice(0, eq)] = value
+        try { value = parseJsonInput(raw) }
+        catch (error) {
+          // Bare words remain string parameters; valid JSON must not overflow.
+          if (!(error instanceof SyntaxError)) throw error
+        }
+        fields[param.slice(0, eq)] = value
       }
     } catch (error) {
       process.exitCode = reportCliFailure(error instanceof SyntaxError
@@ -72,19 +77,12 @@ export function createQueryCommand(): Command {
     }
     try {
       if (options.all || options.tag !== undefined) {
-        const batch = await apiCall('/api/query', 'POST', { capability_id: capabilityId, input, ...(options.tag !== undefined ? { tag: options.tag } : { all: true }), no_cache: !options.cache }) as { status: keyof typeof EXIT_CODE }
+        const batch = await apiCall('/api/query', 'POST', { capability_id: capabilityId, input, wait_ms: Math.min(waitMs, 30_000), ...(options.tag !== undefined ? { tag: options.tag } : { all: true }), no_cache: !options.cache }) as { status: keyof typeof EXIT_CODE }
         console.log(JSON.stringify(batch, null, 2))
         process.exitCode = EXIT_CODE[batch.status] ?? 1
         return
       }
       const connection = await resolveConnection(connectionId)
-      if (connection.contract === 2) {
-        const ticket = await apiCall('/api/domains', 'POST', { action: 'invoke', connection_id: connection.id, connector_id: connection.connector_id, operation: capabilityId, input, no_cache: !options.cache }) as { id: string }
-        const result = options.async ? ticket : await waitForOperation(ticket.id, waitMs)
-        console.log(JSON.stringify(result, null, 2))
-        process.exitCode = 'state' in result ? (result['state'] === 'success' ? 0 : ['pending', 'running', 'reconciling'].includes(String(result['state'])) ? EXIT_CODE.pending : 1) : EXIT_CODE.pending
-        return
-      }
       const body = { connection_id: connection.id, capability_id: capabilityId, input, ...(!options.cache ? { no_cache: true } : {}) }
       if (options.async) {
         console.log(JSON.stringify(await apiCall('/api/tasks', 'POST', body), null, 2))

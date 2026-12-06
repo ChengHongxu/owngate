@@ -1,112 +1,125 @@
-# 查询连接能力与提供 RSS 订阅
+# 能力调用、会话上下文与 RSS 订阅
 
-连接负责接入外部平台；订阅负责向 RSS 阅读器输出内容。查询与对话通过连接能力调用，订阅在独立的「订阅」页面管理。
+在 OwnGate 中，**连接**是所有外部平台的统一上游入口，**订阅**是基于任意连接的可订阅能力对外输出的聚合 RSS / Atom Feed。查询、持久操作与有状态会话均经统一能力接口调用，订阅在独立的「订阅」页面和统一命令下管理。
 
-## 添加连接与授权调用
+## 1. 准备连接与权限
 
-1. 在「连接 → 添加连接」选择连接器，填写名称和端点、模型等配置。
-2. 在连接详情录入所需凭据。凭据使用共享 Vault 保存，不放进能力输入或订阅规则。
-3. 在「客户端 → 连接权限」授权具体操作。`gateway.subscribe` 允许客户端基于连接创建订阅，还必须拥有所选同步操作的权限。`gateway.events/history/attachments/manage` 分别控制业务事件、会话历史、附件、任务恢复。
-4. 在连接详情选择已授权客户端试用查询；真实调用使用 MCP/API/CLI。
+1. 在「插件市场」安装所需平台插件，前往「连接 → 添加连接」配置连接名称、平台参数并完成凭据录入或远程登录。
+2. 在「客户端与 MCP → 连接权限」为客户端勾选具体能力：
+   - 创建订阅需授予对应来源连接的 `gateway.subscribe` 以及目标可订阅能力的权限；
+   - 读取业务事件与执行任务恢复/取消分别由 `gateway.events` 与 `gateway.manage` 控制。
+3. 管理员可在连接详情选择已授权客户端试调能力；业务调用统一通过 MCP、CLI 或 HTTP API 完成。
 
-HTTP 运行时默认只允许连接的 `endpoint`；其他路径通过 `allowed_endpoints` 显式配置。默认禁止内网和重定向，自己控制的内网服务需启用 `allow_private`。更改目标端点会清除凭据，需重新录入。
+HTTP 运行时默认仅允许连接声明的端点，禁止私网访问与自动重定向；修改目标端点会清除已存凭据以防凭据泄露，需重新录入。
 
-## 直接查询
+## 2. 统一能力调用与持久任务
 
-```sh
-owngate query AFF account.balance
-owngate query '我的订单接口' query --input '{"page":1}'
-```
-
-HTTP 带客户端 Bearer 令牌，向 `POST /api/domains` 提交：
-
-```json
-{"action":"invoke","connection_id":"连接ID","connector_id":"http-json-asset","operation":"query","input":{"page":1}}
-```
-
-返回 `{id,state,resource_id}`；用 `{"action":"status","operation_id":"操作ID"}` 读取结果。内部 resource_id 只用于执行和事件，不需要用户先创建资产。`POST /api/invoke` 返回 HTTP 202 与同一票据；MCP `query` 返回票据后通过 `domain_read status` 读取。
-
-## 创建阅读器订阅
-
-1. 打开「订阅 → 创建订阅」。
-2. 在同一个创建弹窗中填写名称、同步间隔并选择已有连接，无需先选择来源再进入下一步。每个连接在编辑器中显示为一个来源组，可直接同时勾选关注流、推荐流等选项；有多个同步能力时，也在组内多选。每条选中的内容流在自己的行内配置条目数等参数；例如关注流 8 条、推荐流 25 条，互不影响。点击最后一组下方的「＋ 添加来源」继续添加其他连接，上一组自动收起为摘要，新组展开并聚焦。创建和保存按钮固定在弹窗底栏。同一订阅最多 50 个同步组合，共用筛选条件和同步间隔。
-3. 打开该订阅的「Feed 链接」，填写阅读器名称并生成链接。
-4. 将 RSS 或 Atom URL 复制到阅读器。完整 URL 仅生成时显示，按密钥保管。
-
-这个流程使用用户的管理会话，不需要创建或选择客户端。只有声明同步能力的连接可选；添加普通知乎或 Bilibili 连接不会自动获得未实现的同步适配器。
-
-一个订阅可包含多个连接的多个同步能力，只需生成一个 RSS/Atom URL。编辑订阅可以添加、移除或调整来源，原链接保持有效。各来源独立采集，部分失败时其余来源继续更新；展开来源状态可查看出错的来源。内容按连接及上游内容 ID 去重，同一连接的不同流中的相同内容只输出一次。移除来源也会移除该来源独有的 Feed 条目。
-
-多个订阅可以复用同一连接、操作和来源配置的内部同步源。框架按有效订阅的最短间隔采集；暂停或修改间隔后重新计算。每个订阅保存自己的输出快照，暂停后不会跟随其他订阅继续变化。Feed 只读存储，不触发上游请求。
-
-- **暂停**：停止该订阅更新，已保存的 Feed 内容仍可读取。
-- **停止持续同步授权**：阻止继续采集；只有用户可重新授权，客户端不能自行恢复委托。
-- **关闭对外访问**：该订阅的所有 Feed URL 暂停访问，不影响客户端已有的内容读取授权。
-- **撤销链接**：永久撤销单个凭证；可生成新链接，不恢复旧链接。
-- **删除订阅**：停止同步委托、关闭全部链接并移除订阅授权。来源连接保留。
-
-单个来源登录失效会停止该来源采集，已同步内容保留。恢复登录后可恢复订阅同步。遇到平台安全验证时，点击错误状态旁的问号，再选择「打开来源连接」，在远程浏览器完成验证码或安全验证，然后返回点击「重试同步」，该按钮重新启用后台采集，不跳转页面。错误状态和错误代码直接显示，原因及处理方法收在问号中。
-
-## 授权 Agent 访问订阅
-
-在「客户端 → 订阅权限」按订阅配置：
-
-| 权限 | 行为 |
-|---|---|
-| 读取内容 | 读取订阅信息、已同步内容、更新状态和业务事件 |
-| 管理订阅 | 编辑、暂停、恢复、删除；修改筛选或间隔还需来源连接创建订阅及同步操作权限 |
-| 管理 Feed 链接 | 签发和撤销链接；不自动获得读取内容的权限 |
-
-订阅读取不需要来源连接权限，也不会返回完整 Feed URL。拥有连接能力不自动获得已有订阅。客户端代建订阅默认获得该订阅 read/manage，不自动获得 Feed 签发权限。订阅归用户账户，created_by 用于审计和撤销时列出持续订阅。
-
-CLI 创建与读取：
+使用 `owngate cap show <连接> <能力>` 查看能力输入 Schema 与执行契约，再用统一命令 `owngate run` 调用：
 
 ```sh
-owngate subscription add '我的内容来源' --label '关注内容' --every 300 --contains '关键词'
+owngate run <connection-id> <capability-id>
+owngate run <connection-id> <capability-id> --input '{"page":1}'
+```
+
+- **完整 JSON 输入**：`--input` 接受 Schema 允许的任意 JSON（包括显式 `null`、布尔、数字、字符串、数组或对象）；仅省略输入时默认传 `{}`。对象输入可用 `-p key=value` 覆盖字段。
+- **异步与持久任务**：持久能力（或传入 `--async` / HTTP `Prefer: respond-async`）立即返回任务票据 `{ task_id, status: "pending", resource_id? }`。
+- **观察与等待**（不会重复触发上游调用）：
+
+```sh
+owngate task ls
+owngate task get <任务ID> --wait 30s
+owngate task events <任务ID> --after 0
+```
+
+- **取消、重试与核对**：
+
+```sh
+owngate task cancel <任务ID>
+owngate task retry <任务ID>       # 仅限终态只读持久任务
+owngate task reconcile <任务ID>   # 核对 unknown_outcome 远端状态
+```
+
+MCP 使用 `invoke_capability`、`task_list`、`task_get`、`task_cancel`、`task_reconcile`；HTTP 使用 `POST /api/invoke`、`GET /api/tasks`、`GET /api/tasks/:id`、`GET /api/tasks/:id/events`、`POST /api/tasks/:id/cancel`。
+
+> **状态说明**：排队与运行中返回 `result: null`；部分成功返回 `partial`；远端结果不确定时返回 `unknown_outcome`，**严禁更换 `--request-key` 自动重发**，须先核对远端状态或人工决议。本地取消不保证上游已中止执行。
+
+## 3. 能力级 RSS / Atom 订阅与跨平台聚合
+
+任何平台连接只要其某项只读能力声明了 `subscribable: { format: 'feed-item/v1' }`，即可作为订阅来源：
+
+- **同一连接多能力并存**：一个连接下声明了多个可订阅能力时（例如某视频平台的关注动态、观看历史与稍后再看），可同时加入同一聚合订阅；宿主使用 `${connection_id}:${capability_id}` 命名空间隔离条目，互不覆盖。
+- **跨平台自由聚合**：不同平台、不同账号连接的可订阅能力可自由汇聚到同一个订阅，统一按时间排序、关键词/作者筛选并输出包含真实订阅标题、作者、标签与媒体信息的 RSS 2.0（`/feeds/<token>/rss`）或 Atom 1.0（`/feeds/<token>/atom`）。
+- **最小安全间隔保护**：同步间隔受各来源能力声明的 `min_interval_seconds` 下限约束，防止过频采集触发平台风控。
+
+### 3.1 通过 CLI 管理订阅
+
+创建单来源订阅（支持 `<connection>:<capability>` 或 `--capability`）：
+
+```sh
+owngate subscription create <connection-id>:<capability-id> \
+  --label '关注动态' --every 300 --contains '关键词'
+```
+
+跨平台或同连接多能力聚合订阅：
+
+```sh
+owngate subscription combine --label '每日精选' --every 600 \
+  <connection-a>:<capability-1> \
+  <connection-a>:<capability-2> \
+  <connection-b>:<capability-1>
+```
+
+需要为单个来源传入额外能力参数（`config`）时使用 `--sources` JSON 数组：
+
+```sh
+owngate subscription combine --label '自定义聚合' --every 600 \
+  --sources '[{"connection":"<connection-a>","capability":"<capability-1>","config":{"limit":20}},{"connection":"<connection-b>","capability":"<capability-1>","config":{}}]'
+```
+
+读取、编辑（含替换 `sources`）、启停与签发独立 Feed 凭证：
+
+```sh
 owngate subscription ls
 owngate subscription read <订阅ID>
+owngate subscription edit <订阅ID> --patch '{"label":"新名称","interval_ms":900000}'
 owngate subscription pause <订阅ID>
 owngate subscription resume <订阅ID>
 owngate subscription feed <订阅ID>
+owngate subscription revoke-feed <凭证ID>
 ```
 
-`feed` 需单独授权，输出包含秘密。客户端添加或替换来源必须拥有每个来源连接的 `gateway.subscribe` 及对应同步操作权限，并拥有目标订阅的管理权限。普通连接器不允许客户端覆盖管理员配置；受管信息流仅允许声明并校验过的来源选项，不能改变认证或扩大出网范围。
+### 3.2 通过 MCP 与 HTTP 管理订阅
 
-订阅的 read/feed 权限覆盖整个聚合结果。添加来源后，已授权的读取客户端和现有 Feed 链接都会看到新增内容；需要不同可见范围时，请创建独立订阅。
+MCP 使用正交工具 `subscription_list`、`subscription_read`、`subscription_create` 与 `subscription_manage`（`action: "update" | "delete" | "enable" | "feed_token" | "revoke_feed"`）。例如替换订阅来源时，向 `subscription_manage` 提交完整保留列表 `patch.sources`；HTTP 侧向 `POST /api/domains` 提交对应命令。
 
-CLI 聚合多个已有连接（名称或 ID）：
+### 3.3 订阅权限隔离与撤销
+
+在「客户端与 MCP → 订阅权限」按订阅授予三类独立权限：
+
+| 权限 | 作用范围 |
+|---|---|
+| `read` | 读取订阅元数据、已同步内容与业务事件；**无需**来源连接权限，也不返回明文 Feed URL |
+| `manage` | 编辑、启停、删除订阅；修改筛选、间隔或替换来源时额外校验对各来源连接的 `gateway.subscribe` 与对应能力权限 |
+| `feed` | 签发与撤销独立 Feed 链接（凭证属秘密，不自动授予读取内容权限） |
+
+- 订阅归用户账户所有，后台同步由账户持久委托驱动。撤销客户端时可选择是否「同时停止此客户端创建的订阅同步」；客户端被撤销或移除 `feed` 权限时，其签发的全部 Feed 链接立即永久失效（管理员在后台签发的链接独立保留）。
+- Feed 阅读器请求仅读取 OwnGate 本地持久快照，不触发上游平台采集；暂停订阅时保留该订阅独立快照。
+
+## 4. 有状态上下文与连续调用
+
+对于声明了有状态上下文的持久能力（例如连续对话），首次调用无需预建资源，由服务端返回 `resource_id`，后续通过 `--resource-id`（CLI）或 `resource_id`（MCP/HTTP）续用：
 
 ```sh
-owngate subscription combine --label '每日阅读' --every 300 --sources '[{"connection":"知乎","operation":"feed.list","config":{"source":"recommended"}},{"connection":"Bilibili","operation":"feed.list","config":{"source":"recommended"}}]'
+owngate run <connection-id> <capability-id> --request-key req-001 --input '{"text":"你好"}'
+owngate task get <任务ID> --wait 30s
+owngate resource read <上下文ID>
+owngate run <connection-id> <capability-id> --resource-id <上下文ID> --request-key req-002 --input '{"text":"请继续"}'
 ```
 
-HTTP/MCP 复用 `subscribe/read/enable/update_subscription/delete_subscription/feed_token/revoke_feed`。例如：
+- 上下文严格按创建客户端隔离，跨客户端移交必须通过显式 `transfer`；
+- 业务事件流可通过 HTTP `GET /api/resources/:id/events`（支持 `Last-Event-ID`）、CLI `owngate resource events <上下文ID> --after 0` 或 MCP `context_manage`（`action: "events"`）按游标续读。
 
-```json
-{"action":"subscribe","sources":[{"connection_id":"知乎连接ID","connector_id":"zhihu","operation":"feed.list","config":{"source":"recommended"}},{"connection_id":"Bilibili连接ID","connector_id":"bilibili","operation":"feed.list","config":{"source":"recommended"}}],"label":"每日阅读","interval_ms":300000}
-```
+## 5. 当前容量边界
 
-修改命令为 `{"action":"update_subscription","resource_id":"订阅ID","patch":{"label":"新名称","interval_ms":600000}}`。替换来源可提交 `patch.sources`（结构同创建时的 `sources`），传入完整保留列表；不能同时提交 `sources` 和单来源字段。生成链接可指定 `label`；Feed 位于 `/feeds/<token>/rss` 或 `/feeds/<token>/atom`。
-
-## 撤销客户端
-
-在撤销对话框查看该客户端创建的持续订阅，可选择「同时停止此客户端创建的订阅同步」。不勾选时，用户账户的持续同步委托继续有效。
-
-撤销客户端会立即阻止其 API/MCP 访问，并永久撤销由它签发的全部 Feed 凭证。单独移除某订阅的 Feed 管理权限，也永久撤销它为该订阅签发的链接，重新授权不会恢复旧链接。用户在管理界面签发的阅读器链接独立存在。
-
-## 调用会话
-
-```sh
-owngate cap ls '我的模型服务'
-owngate call '我的模型服务' send --key request-001 --input '{"text":"你好"}'
-owngate operation get <操作ID>
-owngate resource read <返回的resource_id>
-```
-
-能力名以 cap ls / show 的发现结果为准，示例连接声明 send。后续调用使用 `call <连接> <能力> --resource <resource_id>`；不需要独立的连接类别命令。会话保持创建客户端隔离；发送需稳定 request_key。远端结果 unknown 时不得换键重发，先 reconcile 或人工核对。附件、历史和事件分别授权。上下文转交必须显式 transfer。
-
-HTTP `GET /api/resources/:id/events` 使用 Bearer 认证，支持 Last-Event-ID；MCP 用 `domain_read events` 游标续读。订阅内容事件位于订阅 ID，不暴露共享源的内容。
-
-## 当前边界
-
-旧查询任务与持久操作仍使用不同存储；管理后台任务列表只汇总旧查询任务。旧聚合查询与 CLI --all/--tag 尚未合并新执行器。订阅最多显示 500 项、Feed 最多 200 项，无自动归档；客户端不能任意创建新来源参数组合。真实平台验证范围见[验收记录](../reference/domain-validation.md)。
+- 单内部同步源最多保留 10,000 条、单次同步上限 1,000 条、订阅展示上限 500 条、RSS/Atom Feed 输出上限 200 条；单次网络响应上限 8 MiB、单次操作上限 120 秒。
+- 管理员与客户端的任务列表、详情、事件与取消入口均已统一合并普通任务与持久操作；真实平台验证范围见[领域框架验收与边界](../reference/domain-validation.md)。

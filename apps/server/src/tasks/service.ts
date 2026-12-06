@@ -1,24 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { invoke, err, fail, validateCapabilityInput, isCapabilityRoleAllowed, isClientExpired, filterResultEnvelope } from '@owngate/core';
+import { connectionAdmission, invoke, err, fail, validateCapabilityInput, isClientExpired, filterResultEnvelope, sanitizeResultEnvelope } from '@owngate/core';
 import type {
   ApiError, Capability, Client, InvokeCaller, InvokeOptions, InvokeRequest, InvokeServices,
-  ResultEnvelope, Task, TaskCancellation, TaskStatus,
+  ResultEnvelope, TaskCancellation, TaskStatus, TaskEvent, TaskView,
 } from '@owngate/core';
 import type { DbClient } from '@owngate/db';
 import { vaultContext } from '@owngate/vault';
 import type { Vault, EncryptedBlob } from '@owngate/vault';
 
 export type TaskCaller = InvokeCaller;
-export interface TaskEvent { id: number; task_id: string; event: string; detail: unknown; at: string }
-export interface TaskView extends Task {
-  task_id: string;
-  actor_kind: 'client' | 'admin';
-  actor_id: string;
-  result: ResultEnvelope | null;
-  attempts: number;
-  max_attempts: number;
-  cancellation: TaskCancellation | null;
-}
+export type { TaskEvent, TaskView } from '@owngate/core';
 interface StoredTask {
   id: string; client_id: string; actor_kind: 'client' | 'admin'; actor_id: string | null;
   connection_id: string; capability_id: string; input: string; input_ciphertext: string | null;
@@ -63,6 +54,9 @@ export class TaskService {
   private initialized: Promise<void> | undefined;
   private ticking: Promise<void> | undefined;
   private lastHeartbeat = 0;
+  private readonly executions = new Set<Promise<void>>();
+  private stopping: Promise<void> | undefined;
+  private starting: Promise<void> | undefined;
   private active = new Map<string, { lease: string; controller: AbortController }>();
 
   private cancelActive(id: string): void {
@@ -100,7 +94,7 @@ export class TaskService {
     return client;
   }
 
-  private async authenticate(caller: TaskCaller): Promise<void> {
+  async authenticate(caller: TaskCaller): Promise<void> {
     if (caller.kind === 'admin') {
       if (!caller.user_id || (this.deps.isAdminActive && !await this.deps.isAdminActive(caller.user_id))) {
         throw new TaskServiceError(401, err('UNAUTHENTICATED', 'Admin session is no longer active'));
@@ -116,7 +110,6 @@ export class TaskService {
     const connection = this.deps.services.connections.get(row.connection_id);
     const capability = connection && this.deps.services.capabilities.get(connection.connector_id, row.capability_id);
     if (!connection || !capability) throw new TaskServiceError(403, err('GRANT_REVOKED', 'This task is no longer accessible'));
-    if (!isCapabilityRoleAllowed(connection, capability)) throw new TaskServiceError(403, err('PERMISSION_DENIED', 'Capability is not available for the current connection role'));
     if (caller.kind === 'client') {
       const grant = this.deps.services.auth.getGrants(caller.client_id).find((g) => g.connection_id === row.connection_id);
       if (!grant || (!grant.capabilities.includes(row.capability_id) && !(grant.capabilities.includes('*') && capability.kind === 'query'))) {
@@ -149,14 +142,30 @@ export class TaskService {
   async submit(request: Omit<InvokeRequest, 'token'>, caller: TaskCaller): Promise<{ task_id: string; status: 'pending' }> {
     await this.authenticate(caller);
     await this.initialize();
+    const release = connectionAdmission(this.deps.services).enter(request.connection_id);
+    if (!release) throw new TaskServiceError(409, err('CAPABILITY_DISABLED', 'Connection maintenance is in progress'));
+    try {
+      return await this.accept(request, caller);
+    } finally {
+      release();
+    }
+  }
+
+  private async accept(request: Omit<InvokeRequest, 'token'>, caller: TaskCaller): Promise<{ task_id: string; status: 'pending' }> {
     const owner = this.callerId(caller);
     const row = { actor_kind: caller.kind, actor_id: owner, client_id: caller.kind === 'client' ? owner : '',
       connection_id: request.connection_id, capability_id: request.capability_id } as const;
     const capability = this.access(row, caller);
     const connection = this.deps.services.connections.get(request.connection_id)!;
+    if (this.deps.services.capabilities.permits?.(connection.connector_id, capability.id) === false) {
+      throw new TaskServiceError(403, err('CAPABILITY_DISABLED', 'Capability is not approved by the host'));
+    }
     if (connection.paused) throw new TaskServiceError(409, err('CAPABILITY_DISABLED', 'Connection is paused'));
     if (capability.kind !== 'query' || capability.effect !== 'read') {
       throw new TaskServiceError(403, err('CAPABILITY_DISABLED', 'Write operations are not enabled in this release'));
+    }
+    if (capability.approval !== 'never') {
+      throw new TaskServiceError(403, err('APPROVAL_REQUIRED', 'This capability requires approval before execution'));
     }
     const inputError = validateCapabilityInput(capability, request.input);
     if (inputError) throw new TaskServiceError(400, inputError);
@@ -197,17 +206,49 @@ export class TaskService {
       result = filterResultEnvelope(result, capability, caller.kind,
         this.deps.invokeOpts, client, grant);
     }
-    return this.sanitize({ id: row.id, task_id: row.id, client_id: row.client_id,
+    // Only the host result has structural field paths; input remains ordinary business data.
+    const task = this.sanitize({ id: row.id, task_id: row.id, client_id: row.client_id,
       actor_kind: row.actor_kind, actor_id: row.actor_id ?? row.client_id,
       connection_id: row.connection_id, capability_id: row.capability_id,
       input: row.input_ciphertext ? this.open(row.input_ciphertext, row.id, 'input') : {}, status: row.status,
       created_at: row.created_at, ...(row.started_at ? { started_at: row.started_at } : {}),
       ...(row.finished_at ? { finished_at: row.finished_at } : {}),
-      attempts: row.attempts, max_attempts: row.max_attempts, result,
+      attempts: row.attempts, max_attempts: row.max_attempts,
       cancellation: row.cancellation ? JSON.parse(row.cancellation) as TaskCancellation : null });
+    return { ...task, result: result ? sanitizeResultEnvelope(result, this.deps.invokeOpts.sanitize) : null };
   }
 
   async get(id: string, caller: TaskCaller): Promise<TaskView> { return this.view(await this.load(id, caller), caller); }
+
+  async candidates(caller: TaskCaller, before?: import('./page.js').TaskPosition): Promise<import('./page.js').TaskCandidate[]> {
+    await this.authenticate(caller);
+    await this.initialize();
+    const rows = await this.db.rawQuery(`SELECT * FROM tasks WHERE
+      (? IS NULL OR created_at < ? OR (created_at = ? AND id < ?))
+      AND actor_kind = 'client' AND COALESCE(actor_id, client_id) = ?
+      ORDER BY created_at DESC, id DESC LIMIT 100`,
+    [before?.at ?? null, before?.at ?? null, before?.at ?? null, before?.id ?? null, this.callerId(caller)]) as StoredTask[];
+    await this.authenticate(caller);
+    return rows.map(row => ({ at: row.created_at, id: row.id, prepare: async () => {
+      this.access(row, caller);
+      return () => this.view(row, caller);
+    } }));
+  }
+
+  async adminCandidates(before?: import('./page.js').TaskPosition, caller?: Extract<TaskCaller, { kind: 'admin' }>): Promise<import('./page.js').TaskCandidate[]> {
+    const adminCaller: Extract<TaskCaller, { kind: 'admin' }> = caller ?? { kind: 'admin', user_id: '' };
+    if (caller) await this.authenticate(caller);
+    await this.initialize();
+    const rows = await this.db.rawQuery(`SELECT * FROM tasks WHERE
+      (? IS NULL OR created_at < ? OR (created_at = ? AND id < ?))
+      ORDER BY created_at DESC, id DESC LIMIT 100`,
+    [before?.at ?? null, before?.at ?? null, before?.at ?? null, before?.id ?? null]) as StoredTask[];
+    if (caller) await this.authenticate(caller);
+    return rows.map(row => ({ at: row.created_at, id: row.id, prepare: async () => {
+      this.access(row, adminCaller);
+      return () => this.view(row, adminCaller);
+    } }));
+  }
 
   async list(caller: TaskCaller, options: { limit?: number; before?: string } = {}): Promise<TaskView[]> {
     await this.authenticate(caller);
@@ -228,11 +269,19 @@ export class TaskService {
 
   async events(id: string, caller: TaskCaller, after = 0): Promise<TaskEvent[]> {
     const row = await this.load(id, caller);
-    const events = await this.db.rawQuery('SELECT id, task_id, event, detail, at FROM task_events WHERE task_id = ? AND id > ? ORDER BY id LIMIT 500',
-      [id, Math.max(0, after)]) as Array<Omit<TaskEvent, 'detail'> & { detail: string | null }>;
+    const events = await this.db.rawQuery('SELECT id, task_id, event, detail, source_ciphertext, at FROM task_events WHERE task_id = ? AND id > ? ORDER BY id LIMIT 500',
+      [id, Math.max(0, after)]) as Array<Omit<TaskEvent, 'detail'> & { detail: string | null; source_ciphertext: string | null }>;
     await this.authenticate(caller);
     this.access(row, caller);
-    return this.sanitize(events.map((event) => ({ ...event, detail: event.detail ? JSON.parse(event.detail) as unknown : null })));
+    return this.sanitize(events.map(({ source_ciphertext, ...event }) => {
+      const detail: unknown = event.detail ? JSON.parse(event.detail) : null;
+      if (!source_ciphertext) return { ...event, detail };
+      const attempt = (detail as { attempt?: unknown } | null)?.attempt;
+      if (!Number.isSafeInteger(attempt) || (attempt as number) < 1) throw new Error('Invalid task attempt attribution');
+      const source = this.deps.vault.decryptJSON<NonNullable<TaskEvent['source']>>(
+        JSON.parse(source_ciphertext) as EncryptedBlob, vaultContext.taskAttempt(id, attempt as number));
+      return { ...event, detail, source };
+    }));
   }
 
   async cancel(id: string, caller: TaskCaller): Promise<TaskView> {
@@ -243,8 +292,7 @@ export class TaskService {
     // rather than the earlier read, to avoid falsely claiming "never sent".
     await this.db.rawTransaction([
       { sql: `UPDATE tasks SET cancellation = CASE WHEN status = 'pending'
-          THEN ? ELSE ? END, status = 'cancelled', cancel_requested_at = ?, finished_at = ?,
-          lease_owner = NULL, lease_expires_at = NULL
+          THEN ? ELSE ? END, status = 'cancelled', cancel_requested_at = ?, finished_at = ?
           WHERE id = ? AND status IN ('pending', 'running')`,
         params: [JSON.stringify({ state: 'cancelled_before_send', remote_confirmed: false, may_continue_remote: false }),
           JSON.stringify({ state: 'cancelled_local', remote_confirmed: false, may_continue_remote: true }), now, now, id] },
@@ -263,7 +311,7 @@ export class TaskService {
       const now = this.timestamp();
       const result = await this.db.rawTransaction([
         { sql: `UPDATE tasks SET cancellation = CASE WHEN status = 'pending' THEN ? ELSE ? END,
-            status = 'cancelled', cancel_requested_at = ?, finished_at = ?, lease_owner = NULL, lease_expires_at = NULL
+            status = 'cancelled', cancel_requested_at = ?, finished_at = ?
             WHERE id = ? AND status IN ('pending','running')`, params: [
           JSON.stringify({ state: 'cancelled_before_send', remote_confirmed: false, may_continue_remote: false }),
           JSON.stringify({ state: 'cancelled_local', remote_confirmed: false, may_continue_remote: true }), now, now, id] },
@@ -275,25 +323,35 @@ export class TaskService {
     return count;
   }
 
-  async start(): Promise<void> {
-    if (this.running) return;
-    await this.initialize();
-    this.running = true;
-    const interval = Math.max(10, Math.min(this.deps.pollIntervalMs ?? 250, this.heartbeatMs));
-    this.timer = setInterval(() => { void this.tick().catch(() => { /* Retry DB availability on the next bounded tick. */ }); }, interval);
-    this.timer.unref();
-    await this.tick();
+  start(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    if (this.starting) return this.starting;
+    this.starting = (async () => {
+      if (this.running) return;
+      await this.initialize();
+      if (this.stopping) return;
+      this.running = true;
+      const interval = Math.max(10, Math.min(this.deps.pollIntervalMs ?? 250, this.heartbeatMs));
+      this.timer = setInterval(() => { void this.tick().catch(() => { /* Retry DB availability on the next bounded tick. */ }); }, interval);
+      this.timer.unref();
+      await this.tick();
+    })().finally(() => { this.starting = undefined; });
+    return this.starting;
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     for (const entry of this.active.values()) entry.controller.abort();
-    this.active.clear();
-    await this.ticking?.catch(() => {});
-    // Do not mark running jobs as successful or cancelled on shutdown. Their
-    // leases expire and recovery decides whether a read can safely be retried.
+    this.stopping = (async () => {
+      await Promise.allSettled([this.starting, this.ticking]);
+      await Promise.allSettled([...this.executions]);
+      this.active.clear();
+      // Leases expire and recovery decides whether a read can safely be retried.
+    })();
+    return this.stopping;
   }
 
   private tick(): Promise<void> {
@@ -327,11 +385,15 @@ export class TaskService {
           params: [JSON.stringify({ lease_acquired: true }), now, lease] },
       ]);
       const row = (results[0] as StoredTask[])[0];
-      if (!row) break;
+      if (!row || !this.running) break;
       const controller = new AbortController();
       this.active.set(row.id, { lease, controller });
-      void this.execute(row, lease, controller).catch(() => { /* Lease recovery handles a failed persistence write. */ })
-        .finally(() => { if (this.active.get(row.id)?.lease === lease) this.active.delete(row.id); });
+      const execution = this.execute(row, lease, controller).catch(() => { /* Lease recovery handles a failed persistence write. */ })
+        .finally(() => {
+          if (this.active.get(row.id)?.lease === lease) this.active.delete(row.id);
+          this.executions.delete(execution);
+        });
+      this.executions.add(execution);
     }
   }
 
@@ -363,6 +425,7 @@ export class TaskService {
   private async execute(row: StoredTask, lease: string, controller: AbortController): Promise<void> {
     let result: ResultEnvelope;
     let authorizedRaw: ResultEnvelope | undefined;
+    let admissionUnavailable = false;
     const caller: TaskCaller = row.actor_kind === 'admin'
       ? { kind: 'admin', user_id: row.actor_id ?? '' }
       : { kind: 'client', client_id: row.actor_id ?? row.client_id };
@@ -374,11 +437,35 @@ export class TaskService {
       result = await invoke({ connection_id: row.connection_id, capability_id: row.capability_id,
         input: this.open(row.input_ciphertext!, row.id, 'input'), ...(row.no_cache ? { no_cache: true } : {}) },
       this.deps.services, { ...this.deps.invokeOpts, signal: controller.signal,
-        onAuthorizedResult: (raw) => { authorizedRaw = raw; } }, caller);
+        onAuthorizedResult: (raw) => { authorizedRaw = raw; },
+        onAdmissionUnavailable: () => { admissionUnavailable = true; } }, caller);
     } catch (error) {
       result = fail(error instanceof TaskServiceError ? error.error : err('INTERNAL_ERROR', 'Task execution could not be completed'), this.source(row));
     }
-    if (!this.running || controller.signal.aborted) return;
+    if (!this.running) return;
+    const cancelledSource = result.source.plugin ? [
+      { sql: `INSERT INTO task_events(task_id,event,detail,source_ciphertext,at)
+          SELECT id,'attempt_returned',?,?,? FROM tasks
+          WHERE id=? AND status='cancelled' AND lease_owner=? AND attempts=?
+          AND NOT EXISTS (SELECT 1 FROM task_events WHERE task_id=? AND event='attempt_returned' AND detail=?)`,
+        params: [JSON.stringify({ attempt: row.attempts }), JSON.stringify(this.deps.vault.encryptJSON({ plugin: result.source.plugin },
+          vaultContext.taskAttempt(row.id, row.attempts))), this.timestamp(), row.id, lease, row.attempts,
+        row.id, JSON.stringify({ attempt: row.attempts })] },
+    ] : [];
+    if (controller.signal.aborted) {
+      if (cancelledSource.length) await this.db.rawTransaction(cancelledSource);
+      return;
+    }
+    if (admissionUnavailable) {
+      await this.db.rawTransaction([
+        { sql: `UPDATE tasks SET status='pending', attempts=attempts-1, available_at=?, lease_owner=NULL, lease_expires_at=NULL
+            WHERE id=? AND lease_owner=? AND status='running' AND lease_expires_at > ?`,
+          params: [new Date(this.clock() + (this.deps.pollIntervalMs ?? 250)).toISOString(), row.id, lease, this.timestamp()] },
+        { sql: `INSERT INTO task_events(task_id,event,detail,at) SELECT ?,'deferred',?,? WHERE changes()=1`,
+          params: [row.id, JSON.stringify({ reason: 'connection_maintenance' }), this.timestamp()] },
+      ]);
+      return;
+    }
     const connection = this.deps.services.connections.get(row.connection_id);
     const cap = connection && this.deps.services.capabilities.get(connection.connector_id, row.capability_id);
     const retry = row.safe_retry === 1 && cap?.kind === 'query' && cap.effect === 'read' && result.outcome === 'error'
@@ -390,11 +477,15 @@ export class TaskService {
     await this.db.rawTransaction([
       { sql: `UPDATE tasks SET status=?, result_ciphertext=?, finished_at=?, available_at=?, lease_owner=NULL, lease_expires_at=NULL
           WHERE id=? AND lease_owner=? AND status='running' AND lease_expires_at > ?`,
-        params: [status, retry ? null : this.seal(this.sanitize(result.outcome === 'error' ? result : authorizedRaw ?? result), row.id, 'result'), retry ? null : now,
+        params: [status, retry ? null : this.seal(sanitizeResultEnvelope(
+          result.outcome === 'error' ? result : authorizedRaw ?? result, this.deps.invokeOpts.sanitize), row.id, 'result'), retry ? null : now,
           retry ? new Date(this.clock() + delay).toISOString() : null, row.id, lease, now] },
-      { sql: `INSERT INTO task_events(task_id,event,detail,at) SELECT ?,?,?,? WHERE changes()=1`,
+      { sql: `INSERT INTO task_events(task_id,event,detail,source_ciphertext,at) SELECT ?,?,?,?,? WHERE changes()=1`,
         params: [row.id, retry ? 'retry_scheduled' : 'finished', JSON.stringify({ status, attempt: row.attempts,
-          ...(result.error ? { code: result.error.code } : {}), ...(retry ? { retry_in_ms: delay } : {}) }), now] },
+          ...(result.error ? { code: result.error.code } : {}), ...(retry ? { retry_in_ms: delay } : {}) }),
+        result.source.plugin ? JSON.stringify(this.deps.vault.encryptJSON({ plugin: result.source.plugin },
+          vaultContext.taskAttempt(row.id, row.attempts))) : null, now] },
+      ...cancelledSource,
     ]);
   }
 }

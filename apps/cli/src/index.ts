@@ -4,12 +4,13 @@ import { createLoginCommand } from './commands/login.js'
 import { createConfigCommand } from './commands/config.js'
 import { createConnCommand } from './commands/conn.js'
 import { createCapCommand } from './commands/cap.js'
+import { createRunCommand } from './commands/run.js'
 import { createQueryCommand } from './commands/query.js'
 import { createTaskCommand } from './commands/task.js'
 import { createMcpCommand } from './commands/mcp.js'
 import { createVaultCommand } from './commands/vault.js'
 import { createAdminCommand } from './commands/admin.js'
-import { createFeedCommand, createActionCommand, createPauseCommand } from './commands/product.js'
+import { createActionCommand, createPauseCommand } from './commands/product.js'
 import { createStatusCommand } from './commands/status.js'
 
 export function createProgram(forCatch = false): Command {
@@ -17,22 +18,22 @@ export function createProgram(forCatch = false): Command {
 
   program
     .name('owngate')
-    .description('通过连接名称查询网站能力')
+    .description('通过连接名称发现与调用平台能力')
     .version('0.1.5')
     .allowExcessArguments(true)
     .action(() => {
       if (program.args.length) program.error(`error: unknown command ${JSON.stringify(program.args[0])}`, { code: 'commander.unknownCommand' })
       program.outputHelp()
     })
-    .addHelpText('after', '\n常用操作：\n  owngate login --server http://localhost:3000\n  owngate conn                         # 查看获准连接\n  owngate cap ls AFF                    # 查看 AFF 的能力\n  owngate cap show AFF account.balance  # 查看参数与示例\n  owngate query AFF account.balance\n  owngate conn use AFF                  # 设置默认连接\n  owngate query account.balance         # 省略默认连接名称\n\n名称含空格时请加引号；脚本中仍可使用完整连接 ID。\n')
+    .addHelpText('after', '\n常用操作：\n  owngate login --server http://localhost:3000\n  owngate conn                                       # 查看获准连接\n  owngate cap ls <connection-id>                     # 查看连接的能力\n  owngate cap show <connection-id> <capability-id>   # 查看参数与示例\n  owngate run <connection-id> <capability-id>        # 统一调用能力\n  owngate query <capability-id> --all                # 跨连接批量查询\n  owngate conn use <connection-id>                   # 设置默认连接\n\n名称含空格时请加引号；脚本中仍可使用完整连接 ID。\n')
 
   program.addCommand(createLoginCommand())
   program.addCommand(createStatusCommand())
   program.addCommand(createConnCommand())
   program.addCommand(createCapCommand())
+  program.addCommand(createRunCommand())
   program.addCommand(createQueryCommand())
   for (const command of gatewayCommands()) program.addCommand(command)
-  program.addCommand(createFeedCommand())
   program.addCommand(createTaskCommand())
   program.addCommand(createActionCommand())
   program.addCommand(createPauseCommand())

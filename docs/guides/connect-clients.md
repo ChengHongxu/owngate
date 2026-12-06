@@ -1,18 +1,20 @@
-# 接入 Agent、命令行和应用
+# 接入 Agent、命令行与应用
 
-先完成[首次使用](first-query.md)，在后台创建客户端并保存其令牌，授予所需连接、能力和字段权限。同一客户端身份可以使用全部接口；接入方式不改变权限范围。
+完成[首次使用](first-query.md)并在后台创建客户端、保存令牌及配置连接/能力/字段授权后，同一客户端令牌可用于 **MCP、CLI 和 HTTP API** 三个入口，权限范围与审计完全一致。
 
-## MCP 客户端
+## 1. MCP 客户端
 
-支持 Streamable HTTP 的客户端直接配置服务器的 `/mcp` 地址，例如 `https://owngate.example.com/mcp`，认证使用客户端 Bearer 令牌。具体配置格式以你的 MCP 客户端为准，后台「客户端 → 接入方法」提供可复制内容。
+支持 Streamable HTTP 的客户端直接配置服务端的 `/mcp` 地址（例如 `https://owngate.example.com/mcp`），请求头携带 `Authorization: Bearer <token>`。后台「客户端与 MCP → 接入方法」提供可直接复制的配置模板。
 
-连接后按以下顺序发现并调用：
+接入后按以下正交工具顺序发现与调用（完整 16 个工具列表见[客户端接口参考](../reference/client-interfaces.md#三mcp16-个正交工具)）：
 
-1. `list_connections` 获取获准连接。
-2. `list_capabilities` 或 `describe_capability` 读取能力的输入、输出和调用策略。
-3. `query` 执行查询；需要持久任务时使用 `task_submit`，随后读取 `task_result`。
+1. `list_connections`：发现当前令牌获准的连接。
+2. `list_capabilities` / `describe_capability`：获取能力的输入输出 Schema、是否支持订阅（`subscribable`）与执行契约。
+3. `invoke_capability`：执行单连接能力（同步读直返结果；传入 `async: true` 或调用持久能力时返回任务票据 `{ task_id, status, resource_id? }`）；跨连接批量查询使用 `query_many`。
+4. `task_get` / `task_list` / `task_cancel` / `task_reconcile`：统一查看任务结果、事件流、取消或核对未知结果。
+5. `subscription_list` / `subscription_read` / `subscription_create` / `subscription_manage` 与 `context_manage`：按授权管理订阅与有状态执行上下文。
 
-只支持 stdio 的本地客户端可使用 CLI 桥接。先在本机按下一节登录，再将命令配置为 `node`，参数配置为本仓库构建产物的绝对路径及 `mcp`：
+仅支持 stdio 的本地客户端可使用 CLI 桥接。先按下一节在本机登录，再将 MCP 客户端配置为：
 
 ```json
 {
@@ -25,11 +27,11 @@
 }
 ```
 
-桥接进程读取本机 CLI 配置；运行 MCP 客户端的用户和环境必须能访问该配置。不要把令牌写入公开的 MCP 配置示例。
+桥接进程复用本机 CLI 登录配置，运行 MCP 客户端的系统用户须能读取该配置文件。切勿将令牌写入公开仓库或示例文件。
 
-## CLI
+## 2. CLI
 
-在仓库根目录构建后登录，令牌通过隐藏输入提示录入：
+在仓库根目录构建后登录（交互提示隐藏输入；脚本环境可用 `--token-stdin` 避免令牌出现在命令行参数中）：
 
 ```sh
 pnpm build
@@ -38,31 +40,32 @@ node apps/cli/dist/bin.js status
 node apps/cli/dist/bin.js conn ls
 ```
 
-假设你将一个连接命名为 `AFF`，可以直接使用名称，不需要复制 ID：
+发现获准能力后，通过统一命令 `owngate run` 调用（支持连接名称、唯一 ID 前缀或完整 ID；能力标识以 `cap ls` / `cap show` 发现结果为准）：
 
 ```sh
-node apps/cli/dist/bin.js cap ls AFF
-node apps/cli/dist/bin.js cap show AFF account.balance
-node apps/cli/dist/bin.js query AFF account.balance
-node apps/cli/dist/bin.js conn use AFF
-node apps/cli/dist/bin.js query account.balance --json
+node apps/cli/dist/bin.js cap ls <connection-id>
+node apps/cli/dist/bin.js cap show <connection-id> <capability-id>
+node apps/cli/dist/bin.js run <connection-id> <capability-id>
+node apps/cli/dist/bin.js conn use <connection-id>
+node apps/cli/dist/bin.js run <capability-id> --json
 ```
 
-能力标识来自当前连接的能力目录，`account.balance` 仅是 New API 等连接的示例，其他平台应替换成目录中的真实能力。脚本可以用 `--token-stdin` 登录，避免把令牌放在 shell 参数中。选择器、异步任务和输出规则见[接口参考](../reference/client-interfaces.md)。
+跨连接批量查询使用 `owngate query <capability-id> --all` 或 `--tag <tag>`；任务与订阅分别使用 `owngate task` 和 `owngate subscription`。完整选项与退出码见[客户端接口参考](../reference/client-interfaces.md)。
 
-## HTTP API
+## 3. HTTP API
 
-在私有环境中设置服务器地址和客户端令牌，再发现获准资源：
+在私有 shell 环境中配置服务地址与客户端令牌，发现并调用已授权能力：
 
 ```sh
 export OWNGATE_SERVER=https://owngate.example.com
 read -r -s OWNGATE_TOKEN
 export OWNGATE_TOKEN
+
 curl --fail-with-body "$OWNGATE_SERVER/api/connections" \
   -H "Authorization: Bearer $OWNGATE_TOKEN"
 ```
 
-从响应取连接 ID 后查询其能力目录：
+获取获准连接 ID 后查询其能力目录：
 
 ```sh
 export OWNGATE_CONNECTION_ID='替换为获准的连接ID'
@@ -70,21 +73,19 @@ curl --fail-with-body "$OWNGATE_SERVER/api/connections/$OWNGATE_CONNECTION_ID/ca
   -H "Authorization: Bearer $OWNGATE_TOKEN"
 ```
 
-对支持 `account.balance` 的连接执行查询：
+选取已授权的能力 ID 发起调用：
 
 ```sh
+export OWNGATE_CAPABILITY_ID='替换为获准的能力ID'
 curl --fail-with-body "$OWNGATE_SERVER/api/invoke" \
   -H "Authorization: Bearer $OWNGATE_TOKEN" \
   -H 'Content-Type: application/json' \
-  --data "{\"connection_id\":\"$OWNGATE_CONNECTION_ID\",\"capability_id\":\"account.balance\",\"input\":{}}"
+  --data "{\"connection_id\":\"$OWNGATE_CONNECTION_ID\",\"capability_id\":\"$OWNGATE_CAPABILITY_ID\",\"input\":{}}"
 ```
 
-以上 shell 示例使用 Bash / Zsh。使用结束后清除环境中的令牌：`unset OWNGATE_TOKEN`。不要将带认证参数的命令或进程诊断发到公开日志。
+使用完毕后清理临时环境变量：`unset OWNGATE_TOKEN`，避免将含认证头的调试日志发到公开渠道。
 
-## 持续运行的小工具
+## 4. 外部应用与轮询建议
 
-让应用的可信宿主管理认证、定时调用和生命周期。宿主可以复用已认证的 MCP 连接，也可以从服务端调用 HTTP API；Agent 获得 MCP 工具访问权不代表它能读取宿主保存的令牌。
-
-生成的 UI 通过宿主桥梁请求获准数据，界面和调度由宿主决定。OwnGate 不托管生成的 UI，也不签发专供浏览器公开使用的令牌。关闭会话后仍要运行的挂件，需要宿主提供持久进程或任务管理。
-
-轮询需要考虑连接器缓存、冷却期和平台限流。`no_cache` 仅跳过 OwnGate 查询缓存，不绕过上游缓存或风控。每 5 秒请求不保证取得每 5 秒更新的数据，尤其不适合浏览器社交连接。
+- **宿主管理凭据**：外部自动化脚本或桌面应用应由可信宿主保管 OwnGate 令牌，通过服务端 HTTP API 或已认证的 MCP 会话获取数据。OwnGate 不托管外部 UI，也不签发供公开浏览器直接嵌入的令牌。
+- **尊重缓存与风控**：轮询频率应遵守连接器缓存、冷却期与平台限流。`no_cache: true` 仅跳过 OwnGate 查询缓存，不绕过上游缓存或风控；高频轮询不适用于浏览器类平台，持续信息流采集请优先使用[能力级 RSS 订阅](domain-resources.md)。

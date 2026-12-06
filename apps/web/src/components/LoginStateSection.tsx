@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type { ConnectionHealth } from '@owngate/core'
 import { api, type CookieImportResult } from '../lib/api'
 import { parseCookieJson, type CookieItem } from '../lib/cookies'
 import { describeAuthError } from '../lib/http'
@@ -8,8 +9,26 @@ import { StatusBadge } from './StatusBadge'
 import { HelpTip } from './HelpTip'
 import { PageDialog } from './PageDialog'
 
-export function LoginStateSection({ id, onUpdated }: { id: string; onUpdated: () => void }) {
+function formatProbeTime(value: string | null | undefined): string {
+  if (!value) return '尚未探活'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '时间未知'
+  return date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+export function LoginStateSection({
+  id,
+  health,
+  lastProbedAt,
+  onUpdated,
+}: {
+  id: string
+  health?: ConnectionHealth
+  lastProbedAt?: string | null
+  onUpdated: () => void
+}) {
   const qc = useQueryClient()
+  const cookieInputId = useId()
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const [importing, setImporting] = useState(false)
@@ -55,12 +74,17 @@ export function LoginStateSection({ id, onUpdated }: { id: string; onUpdated: ()
             {probe.isPending ? '检测中…' : '检测登录态'}
           </button>
         </div>
-        {probe.data && (
+        <div className="login-state-summary">
           <div className="card-row">
-            <StatusBadge status={probe.data.status} />
-            {probe.data.reason && <p className="muted small">{probe.data.reason}</p>}
+            <StatusBadge status={probe.data?.status ?? health?.status ?? 'unverified'} />
+            <span className="muted small">
+              上次探活：{lastProbedAt ? <time dateTime={lastProbedAt}>{formatProbeTime(lastProbedAt)}</time> : '尚未探活'}
+            </span>
           </div>
-        )}
+          {(probe.data?.reason ?? health?.reason) && (
+            <p className="muted small">{probe.data?.reason ?? health?.reason}</p>
+          )}
+        </div>
         {probe.isError && <p className="error-text">检测失败：{describeAuthError(probe.error)}</p>}
       <div className="connection-cookie-import"><button type="button" className="link" onClick={() => setImporting(true)}>导入已有登录态</button></div>
       {importing && <PageDialog title="导入已有登录态" onClose={closeImport} dismissible={!importCookies.isPending}>
@@ -78,12 +102,14 @@ export function LoginStateSection({ id, onUpdated }: { id: string; onUpdated: ()
       >
         <div>
           <div className="connection-inline-title"><p className="card-title">导入 Cookie</p><HelpTip label="导入登录态说明">
-            适合服务器登录会触发异地验证的站点：在自己电脑上登录后用浏览器扩展导出 cookie（JSON 数组），粘贴到这里。需要二次验证。
+            适合服务器登录会触发异地验证的平台：在自己电脑上登录后用浏览器扩展导出 cookie（JSON 数组），粘贴到这里。需要二次验证。
           </HelpTip></div>
         </div>
-        <label>
+        <label htmlFor={cookieInputId}>
           cookie JSON
           <textarea
+            id={cookieInputId}
+            name="cookies"
             value={text}
             onChange={(e) => setText(e.target.value)}
             rows={6}

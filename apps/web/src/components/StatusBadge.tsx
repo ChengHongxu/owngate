@@ -25,7 +25,7 @@ export const STATUS_STYLES: Record<string, { label: string; icon: IconName; clas
   failed: { label: '失败', icon: 'close', className: 'status status-error' },
   cancelled: { label: '已取消本地任务', icon: 'minus', className: 'status status-muted' },
   unknown_outcome: { label: '远端结果不明', icon: 'question', className: 'status status-warn' },
-  approved: { label: '已批准，写执行仍关闭', icon: 'check', className: 'status status-muted' },
+  approved: { label: '已批准', icon: 'check', className: 'status status-ok' },
   rejected: { label: '已拒绝', icon: 'close', className: 'status status-muted' },
   expired: { label: '已过期', icon: 'clock', className: 'status status-muted' },
   stale: { label: '内容已变更', icon: 'warning', className: 'status status-warn' },

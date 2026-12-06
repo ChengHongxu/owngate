@@ -12,6 +12,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@owngate/connector-runtime": "workspace:*",
     "@owngate/core": "workspace:*",
     "@owngate/browser-runtime": "workspace:*",
     "fastify": "^5.4.0",

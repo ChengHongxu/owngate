@@ -26,7 +26,6 @@ export DB_PATH="$PWD/out/dev/owngate.db"
 export OWNGATE_ORIGIN=http://localhost:3000
 export OWNGATE_RP_ID=localhost
 export WEB_ROOT="$PWD/apps/web/dist"
-export CONNECTORS_DIR="$PWD/connectors"
 pnpm dev
 ```
 
@@ -42,7 +41,7 @@ pnpm --filter @owngate/web dev
 
 Vite 默认端口为 5173，代理后台到本机 3000。使用这个地址进行真实认证时，应将 server 的 `OWNGATE_ORIGIN` 同步为 `http://localhost:5173` 并重启；RP ID 仍为 `localhost`。同一实例的后台 Origin 应保持一致。
 
-本机 server 默认配置不能替代 browser、egress 和 HTTP runtime。要验证真实站点访问与隔离，请按[部署指南](deploy/README.md)启动完整 Compose 环境；只开发组件可使用[测试指南](docs/guides/testing.md)中的隔离夹具。
+开发实例首次启动后可用[插件指南](docs/guides/plugins.md)中的本地目录或导入流程安装插件。要验证真实站点访问与隔离，请按[部署指南](deploy/README.md)启动完整 Compose 环境。只开发组件时，可使用[测试指南](docs/guides/testing.md)中的隔离夹具。
 
 ## 找到代码
 
@@ -82,4 +81,4 @@ pnpm test
 
 版本维护者可按[发布指南](docs/guides/releases.md)推送版本 tag，自动构建镜像并生成部署包。
 
-开发新的数据源、资产或对话连接器，请从[契约 v2 开发指南](docs/guides/develop-domain-connectors.md)开始。可运行最小模块在 `connectors/reference`，故障与契约测试在 `apps/server/test/domains.test.ts`。
+开发平台插件请从[插件指南](docs/guides/plugins.md)开始。开发宿主领域运行时请参阅[领域契约指南](docs/guides/develop-domain-connectors.md)及 `connectors/reference` 中的夹具。

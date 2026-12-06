@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { invoke, reserveInvocationSequence } from '../src/invoke/index.js';
+import { invoke, reserveInvocationSequence, connectionAdmission, validateCapabilityInput } from '../src/invoke/index.js';
 import type {
   InvokeRequest, InvokeServices, InvokeOptions,
   CapabilityRegistry, ConnectionStore, AuthStore,
@@ -7,7 +7,7 @@ import type {
   ExecutionEvent,
 } from '../src/invoke/index.js';
 import type { Capability, Connection, Client, Grant } from '../src/types/index.js';
-import type { ResultEnvelope } from '../src/envelope/index.js';
+import { ok, type ResultEnvelope } from '../src/envelope/index.js';
 
 // ── Test fixtures ─────────────────────────────────────────────────────────
 
@@ -91,6 +91,91 @@ const REQ: InvokeRequest = {
   capability_id: 'account.balance',
   input: {},
 };
+
+describe('host capability authorization', () => {
+  it.each(['always', 'policy'] as const)('requires approval for %s reads before cache or execution', async approval => {
+    const services = makeServices({ capabilities: { get: () => ({ ...CAP, approval }) } });
+    services.cache.get = vi.fn();
+    for (const caller of [undefined, { kind: 'admin', user_id: 'admin', verify: true }] as const) {
+      const result = await invoke(REQ, services, OPTS, caller);
+      expect(result.error?.code).toBe('APPROVAL_REQUIRED');
+      expect(result.status).toBe('needs_approval');
+      expect(result.data).toBeNull();
+    }
+    expect(services.cache.get).not.toHaveBeenCalled();
+    expect(services.dispatch.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('denies host-disabled reads before cache access despite supported overrides and administrator verification', async () => {
+    const services = makeServices({ capabilities: { get: () => CAP, permits: () => false },
+      connections: { get: () => ({ ...CONN, capability_states: { [CAP.id]: { status: 'supported' } } }) } });
+    services.cache.get = vi.fn();
+    for (const caller of [undefined, { kind: 'admin', user_id: 'admin', verify: true }] as const) {
+      expect((await invoke(REQ, services, OPTS, caller)).error?.code).toBe('CAPABILITY_DISABLED');
+    }
+    expect(services.cache.get).not.toHaveBeenCalled();
+    expect(services.dispatch.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(['cache', 'dispatch', 'audit', 'observation'] as const)('rechecks host approval after asynchronous %s work', async stage => {
+    let approved = true;
+    const services = makeServices();
+    services.capabilities.permits = () => approved;
+    const prior = await services.dispatch.dispatch(CONN, CAP, {});
+    vi.mocked(services.dispatch.dispatch).mockClear();
+    if (stage === 'cache') services.cache.get = async () => { approved = false; return { envelope: prior, ttl: 60, cached_at: '2026-11-14', expires_at: '2100-01-01' }; };
+    if (stage === 'dispatch') services.dispatch.dispatch = vi.fn(async () => { approved = false; return prior; });
+    if (stage === 'audit') services.audit.append = async entry => { if (entry.action.endsWith(':success')) approved = false; };
+    const options = stage === 'observation' ? { ...OPTS, onInvocationResult: async () => { approved = false; return undefined; } } : OPTS;
+    expect((await invoke(REQ, services, options)).error?.code).toBe('CAPABILITY_DISABLED');
+    if (stage === 'cache') expect(services.dispatch.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(['cache', 'dispatch', 'audit'] as const)('rejects replaced host authority after asynchronous %s work', async stage => {
+    let version = 'approval-1';
+    const services = makeServices(); services.capabilities.version = () => version;
+    const prior = await services.dispatch.dispatch(CONN, CAP, {});
+    if (stage === 'cache') services.cache.get = async () => { version = 'approval-2'; return { envelope: prior, ttl: 60, cached_at: '2026-11-14', expires_at: '2100-01-01' }; };
+    if (stage === 'dispatch') services.dispatch.dispatch = vi.fn(async () => { version = 'approval-2'; return prior; });
+    if (stage === 'audit') services.audit.append = async entry => { if (entry.action.endsWith(':success')) version = 'approval-2'; };
+    expect((await invoke(REQ, services, OPTS)).error?.code).toBe('GRANT_REVOKED');
+  });
+});
+
+describe('connection maintenance admission', () => {
+  it('drains through result observation and rejects new work without dispatching', async () => {
+    const services = makeServices();
+    let finishObservation!: () => void;
+    let observationStarted!: () => void;
+    const started = new Promise<void>(resolve => { observationStarted = resolve; });
+    const observation = new Promise<void>(resolve => { finishObservation = resolve; });
+    const running = invoke(REQ, services, { ...OPTS, onInvocationResult: async () => {
+      observationStarted(); await observation; return undefined;
+    } });
+    await started;
+    let maintained = false;
+    const maintenance = connectionAdmission(services).exclusive(REQ.connection_id, async () => { maintained = true; });
+    const blocked = await invoke(REQ, services, OPTS);
+    expect(blocked.error?.code).toBe('CAPABILITY_DISABLED');
+    expect(services.dispatch.dispatch).toHaveBeenCalledTimes(1);
+    expect(maintained).toBe(false);
+    // Invalid callers still receive authentication errors during maintenance.
+    expect((await invoke({ ...REQ, token: 'bad' }, services, OPTS)).error?.code).toBe('UNAUTHENTICATED');
+    finishObservation();
+    expect((await running).status).toBe('ok');
+    await maintenance;
+    expect(maintained).toBe(true);
+    expect((await invoke(REQ, services, OPTS)).status).toBe('ok');
+  });
+
+  it('releases admission when a store fails', async () => {
+    const services = makeServices({ cache: { get: () => { throw new Error('store failed'); }, set: vi.fn(), invalidate: vi.fn() } });
+    expect((await invoke(REQ, services, OPTS)).error?.code).toBe('INTERNAL_ERROR');
+    let maintained = false;
+    await connectionAdmission(services).exclusive(REQ.connection_id, async () => { maintained = true; });
+    expect(maintained).toBe(true);
+  });
+});
 
 describe('administrator execution observations', () => {
   it('stops at invalid input without dispatching or inventing downstream steps', async () => {
@@ -292,6 +377,37 @@ describe('invoke() support status', () => {
   });
 });
 
+describe('dispatcher result contract', () => {
+  it.each(['envelope', 'source'] as const)('rejects inherited %s fields before result delivery', async target => {
+    const envelope = ok({ balance: 42 }, { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support });
+    const value = target === 'envelope' ? Object.create(envelope) : { ...envelope, source: Object.create(envelope.source) };
+    const services = makeServices({ dispatch: { dispatch: vi.fn().mockResolvedValue(value) } });
+    const result = await invoke(REQ, services, OPTS);
+    expect(result).toMatchObject({ outcome: 'error', data: null, error: { code: 'CONNECTOR_CRASHED' },
+      source: { connection_id: CONN.id, capability_id: CAP.id } });
+    expect(services.cache.set).not.toHaveBeenCalled();
+    expect(JSON.parse(JSON.stringify(result)).source).toMatchObject({ connection_id: CONN.id, capability_id: CAP.id });
+  });
+
+  it.each([
+    null,
+    { outcome: 'success', data: { balance: 42 } },
+    { ...ok({ balance: 42 }, { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support }), status: 'forbidden' },
+    { ...ok({ balance: 42 }, { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support }), warnings: [42] },
+    { ...ok(null, { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support }), outcome: 'error', status: 'error', error: { code: 'PRIVATE_WORKER_ERROR', message: 'private worker detail', retryable: false } },
+  ])('rejects malformed results before caching and observation %#', async value => {
+    const services = makeServices({ dispatch: { dispatch: vi.fn().mockResolvedValue(value) } });
+    const observer = vi.fn<NonNullable<InvokeOptions['onInvocationResult']>>();
+    const result = await invoke(REQ, services, { ...OPTS, onInvocationResult: observer });
+    expect(result).toMatchObject({ outcome: 'error', data: null, error: { code: 'CONNECTOR_CRASHED' } });
+    expect(result.source.connection_id).toBe(CONN.id);
+    expect(services.cache.set).not.toHaveBeenCalled();
+    expect(observer).toHaveBeenCalledOnce();
+    expect(observer.mock.calls[0]?.[0].error?.code).toBe('CONNECTOR_CRASHED');
+    expect(JSON.stringify(result)).not.toContain('private worker');
+  });
+});
+
 describe('fresh invocation result observations', () => {
   it('observes a filtered copy and adopts only the returned support state', async () => {
     const services = makeServices();
@@ -378,6 +494,37 @@ describe('fresh invocation result observations', () => {
     } });
     expect(result.error?.code).toBe(change === 'removed' ? 'CONNECTION_NOT_FOUND' : 'CAPABILITY_DISABLED');
     expect(result.data).toBeNull();
+  });
+
+  it.each(['audit', 'observation'] as const)('honors cancellation during asynchronous error-result %s', async stage => {
+    const controller = new AbortController();
+    const services = makeServices();
+    const execute = vi.mocked(services.dispatch.dispatch).getMockImplementation()!;
+    const plugin = { plugin_id: 'example/cancelled', release_digest: 'a'.repeat(64) };
+    services.dispatch.dispatch = vi.fn(async (...args: Parameters<Dispatcher['dispatch']>): Promise<ResultEnvelope> => ({ ...await execute(...args),
+      status: 'error', outcome: 'error', data: null, source: { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support, plugin },
+      error: { code: 'UPSTREAM_TIMEOUT', message: 'The site timed out', retryable: true },
+    }));
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const capture = vi.fn();
+    const observer = vi.fn(async () => { if (stage === 'observation') { entered(); await gate; } return undefined; });
+    if (stage === 'audit') services.audit.append = vi.fn(async entry => {
+      if (entry.action === `${CAP.id}:error`) { entered(); await gate; }
+    });
+    const pending = invoke(REQ, services, { ...OPTS, signal: controller.signal, onAuthorizedResult: capture, onInvocationResult: observer });
+    await started;
+    controller.abort();
+    release();
+    const result = await pending;
+    expect(result.error?.code).toBe('CAPABILITY_DISABLED');
+    expect(result.data).toBeNull();
+    expect(result.source.plugin).toEqual(plugin);
+    if (stage === 'audit') {
+      expect(capture).not.toHaveBeenCalled();
+      expect(observer).not.toHaveBeenCalled();
+    } else expect(observer).toHaveBeenCalledOnce();
   });
 
   it('preserves the actual execution error when observation races a configuration change', async () => {
@@ -572,6 +719,73 @@ describe('fresh invocation result observations', () => {
 });
 
 describe('invoke() cache', () => {
+  it.each(['error', 'success', 'partial'] as const)('ignores uncloneable %s cache entries', async outcome => {
+    const source = { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support };
+    const envelope = { ...ok({ balance: 99, callback: () => 42 }, source), outcome,
+      status: outcome === 'success' ? 'ok' : outcome === 'partial' ? 'partial' : 'error',
+      ...(outcome === 'error' ? { data: null, error: { code: 'UPSTREAM_ERROR', message: 'private cache detail', retryable: true, details: () => 42 } } : {}),
+    } as ResultEnvelope;
+    const services = makeServices({ cache: { get: () => ({ envelope, cached_at: '2026-11-14', expires_at: '2100-01-01', ttl: 60 }),
+      set: vi.fn(), invalidate: vi.fn() } });
+    const result = await invoke(REQ, services, OPTS);
+    expect(result).toMatchObject({ outcome: 'success', data: { balance: 42 }, cache: null });
+    expect(services.dispatch.dispatch).toHaveBeenCalledOnce();
+    expect(services.cache.set).toHaveBeenCalledOnce();
+    expect(JSON.stringify(result)).not.toContain('private cache');
+  });
+
+  it('ignores cached data that violates the active capability output schema', async () => {
+    const envelope = ok({ balance: 'invalid cached number' }, { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support });
+    const services = makeServices({ cache: { get: () => ({ envelope, cached_at: '2026-11-14', expires_at: '2100-01-01', ttl: 60 }),
+      set: vi.fn(), invalidate: vi.fn() } });
+    const result = await invoke(REQ, services, OPTS);
+    expect(result).toMatchObject({ outcome: 'success', data: { balance: 42 }, cache: null });
+    expect(services.dispatch.dispatch).toHaveBeenCalledOnce();
+    expect(services.cache.set).toHaveBeenCalledOnce();
+    expect(envelope.data).toEqual({ balance: 'invalid cached number' });
+  });
+
+  it.each(['missing-fields', 'inconsistent-status', 'unknown-error', 'wrong-connection', 'wrong-capability', 'invalid-ttl', 'invalid-cached-at', 'invalid-inner-cache'] as const)(
+    'ignores %s cache entries and executes the authorized read', async variant => {
+      const envelope = ok({ balance: 99 }, { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support });
+      const cached = { envelope, cached_at: '2026-11-14', expires_at: '2100-01-01', ttl: 60 };
+      if (variant === 'missing-fields') Reflect.deleteProperty(envelope, 'fields');
+      if (variant === 'inconsistent-status') Object.assign(envelope, { status: 'forbidden' });
+      if (variant === 'unknown-error') Object.assign(envelope, { outcome: 'error', status: 'error', data: null,
+        error: { code: 'PRIVATE_CACHE_ERROR', message: 'private cache detail', retryable: false } });
+      if (variant === 'wrong-connection') envelope.source.connection_id = 'another-connection';
+      if (variant === 'wrong-capability') envelope.source.capability_id = 'another.capability';
+      if (variant === 'invalid-ttl') cached.ttl = -1;
+      if (variant === 'invalid-cached-at') Object.assign(cached, { cached_at: null });
+      if (variant === 'invalid-inner-cache') Object.assign(envelope, { cache: { hit: 'true' } });
+      const before = structuredClone(cached);
+      const services = makeServices({ cache: { get: () => cached, set: vi.fn(), invalidate: vi.fn() } });
+      const observer = vi.fn<NonNullable<InvokeOptions['onInvocationResult']>>();
+      const result = await invoke(REQ, services, { ...OPTS, onInvocationResult: observer });
+      expect(result).toMatchObject({ outcome: 'success', data: { balance: 42 }, cache: null });
+      expect(services.dispatch.dispatch).toHaveBeenCalledOnce();
+      expect(services.cache.set).toHaveBeenCalledOnce();
+      expect(observer).toHaveBeenCalledOnce();
+      expect(cached).toEqual(before);
+      expect(JSON.stringify(result)).not.toContain('private cache');
+    });
+
+  it('snapshots a valid cache entry before asynchronous auditing', async () => {
+    const envelope = ok({ balance: 99 }, { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support });
+    const cached = { envelope, cached_at: '2026-11-14', expires_at: '2100-01-01', ttl: 60 };
+    const services = makeServices({ cache: { get: () => cached, set: vi.fn(), invalidate: vi.fn() }, audit: { append: async () => {
+      cached.envelope.data!.balance = 1000;
+      cached.envelope.source.connection_id = 'another-connection';
+      cached.ttl = -1;
+    } } });
+    const observer = vi.fn();
+    const result = await invoke(REQ, services, { ...OPTS, onInvocationResult: observer });
+    expect(result).toMatchObject({ outcome: 'success', data: { balance: 99 }, source: { connection_id: CONN.id }, cache: { hit: true, ttl: 60 } });
+    expect(services.dispatch.dispatch).not.toHaveBeenCalled();
+    expect(services.cache.set).not.toHaveBeenCalled();
+    expect(observer).not.toHaveBeenCalled();
+  });
+
   it('returns cache hit with cache metadata', async () => {
     const cachedEnvelope: ResultEnvelope = {
       status: 'ok',
@@ -639,6 +853,55 @@ describe('invoke() happy path', () => {
     expect(appendMock.mock.calls[0]?.[0]?.action).toContain('account.balance');
   });
 
+  it.each(['dispatch', 'cache'] as const)('retains release identity when authorization is revoked after %s', async path => {
+    const plugin = { plugin_id: 'example/history', release_digest: 'a'.repeat(64) };
+    const envelope = ok({ balance: 42 }, { connection_id: CONN.id, connection_label: CONN.label,
+      capability_id: CAP.id, support: CAP.support, plugin });
+    let revoked = false;
+    const append = vi.fn();
+    const services = makeServices({ audit: { append }, auth: {
+      getClient: () => ({ ...CLIENT, revoked }), getGrants: () => [GRANT],
+    } });
+    if (path === 'dispatch') {
+      vi.mocked(services.dispatch.dispatch).mockImplementation(async () => { revoked = true; return envelope; });
+    } else {
+      services.cache.get = () => {
+        revoked = true;
+        return { envelope, cached_at: '2024-01-01', expires_at: '2100-01-01', ttl: 60 };
+      };
+    }
+    const result = await invoke(REQ, services, OPTS);
+    expect(result.error?.code).toBe('CLIENT_REVOKED');
+    expect(result.data).toBeNull();
+    expect(result.source.plugin).toEqual(plugin);
+    expect(append).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: `${CAP.id}:denied`, detail: { code: 'CLIENT_REVOKED', plugin },
+    }));
+  });
+
+  it.each(['cache', 'audit', 'filter'] as const)('retains executed release identity after a %s failure', async boundary => {
+    const plugin = { plugin_id: 'example/history', release_digest: 'b'.repeat(64) };
+    const services = makeServices();
+    vi.mocked(services.dispatch.dispatch).mockResolvedValue(ok({ balance: 42 }, {
+      connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support, plugin,
+    }));
+    const fail = () => { throw new Error('private failure'); };
+    if (boundary === 'cache') services.cache.set = fail;
+    if (boundary === 'audit') services.audit.append = fail;
+    const result = await invoke(REQ, services, boundary === 'filter' ? { ...OPTS, onAuthorizedResult: fail } : OPTS);
+    expect(result.error?.code).toBe('INTERNAL_ERROR');
+    expect(result.data).toBeNull();
+    expect(result.source.plugin).toEqual(plugin);
+    expect(JSON.stringify(result)).not.toContain('private failure');
+  });
+
+  it('does not attribute a pre-execution denial to an installed release', async () => {
+    const services = makeServices({ connections: { get: () => ({ ...CONN, paused: true }) } });
+    const result = await invoke(REQ, services, OPTS);
+    expect(result.source).not.toHaveProperty('plugin');
+    expect(services.dispatch.dispatch).not.toHaveBeenCalled();
+  });
+
   it('audits only input structure and a stable fingerprint for execution and cache hits', async () => {
     const capability: Capability = { ...CAP, input: { type: 'object', properties: {
       password: { type: 'string', 'x-secret': true },
@@ -654,13 +917,19 @@ describe('invoke() happy path', () => {
       get: (key) => stored.get(key), invalidate: () => {},
       set: (key, envelope, ttl) => { stored.set(key, { envelope, ttl, cached_at: new Date().toISOString(), expires_at: '2100-01-01' }); },
     } });
-    await invoke({ ...REQ, input }, services, OPTS);
+    const plugin = { plugin_id: 'example/audit', release_digest: 'a'.repeat(64) };
+    const source = { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support };
+    vi.mocked(services.dispatch.dispatch).mockResolvedValue(ok({ balance: 42 }, { ...source, plugin }));
+    expect((await invoke({ ...REQ, input }, services, OPTS)).source.plugin).toEqual(plugin);
+    vi.mocked(services.dispatch.dispatch).mockResolvedValue(ok({ balance: 99 }, { ...source, plugin: { ...plugin, release_digest: 'b'.repeat(64) } }));
     const key = [...stored.keys()][0]!;
     expect(key).toMatch(new RegExp(`^${CONN.id}:${CAP.id}:[a-f0-9]{64}$`));
     expect(key).not.toContain(input.password);
     expect(key).not.toContain(Buffer.from(JSON.stringify(input)).toString('base64url'));
-    await invoke({ ...REQ, input: { amount: input.amount, post: input.post, contact: input.contact, password: input.password,
+    const cached = await invoke({ ...REQ, input: { amount: input.amount, post: input.post, contact: input.contact, password: input.password,
       'unlisted-private-key@example.test': 'private unclassified value' } }, services, OPTS);
+    expect(cached.source.plugin).toEqual(plugin);
+    expect(append.mock.calls.slice(0, 2).map(([entry]) => entry.detail.plugin)).toEqual([plugin, plugin]);
     const entries = append.mock.calls.map(([entry]) => entry as { action: string; detail: { input_summary: { sha256: string; fields: string[]; additional_field_count: number } } });
     expect(entries.map((entry) => entry.action)).toEqual([`${CAP.id}:success`, `${CAP.id}:cache_hit`]);
     expect(entries[0]!.detail.input_summary).toEqual(entries[1]!.detail.input_summary);
@@ -719,7 +988,58 @@ describe('invoke() trusted admin caller', () => {
   });
 });
 
+describe('trusted client read verification', () => {
+  const caller = { kind: 'client', client_id: CLIENT.id, verify: true } as const;
+  it.each(['needs_auth', 'needs_adapter', 'needs_plan'] as const)('retries %s with current client policy and no cache', async status => {
+    const svc = makeServices({
+      auth: { getClientById: () => CLIENT, getClient: () => CLIENT, getGrants: () => [GRANT] },
+      connections: { get: () => ({ ...CONN, capability_states: { [CAP.id]: { status } } }) },
+    });
+    expect((await invoke(REQ, svc, OPTS)).outcome).toBe('error');
+    expect(svc.dispatch.dispatch).not.toHaveBeenCalled();
+    const observer = vi.fn();
+    const env = await invoke(REQ, svc, { ...OPTS, onInvocationResult: observer,
+      redactOutput: () => ({ balance: null }) }, caller);
+    expect(env.outcome).toBe('success');
+    expect(env.data).toEqual({ balance: null });
+    expect(observer.mock.calls[0]?.[1].verification).toBe(true);
+    expect(svc.cache.set).not.toHaveBeenCalled();
+  });
+
+  it.each(['revoked', 'expired', 'grant', 'host', 'paused', 'disabled', 'unsupported', 'write'] as const)('cannot bypass %s restrictions', async restriction => {
+    const cap: Capability = { ...CAP,
+      ...(restriction === 'write' ? { kind: 'action', effect: 'write' } : {}) };
+    const svc = makeServices({
+      auth: { getClient: () => CLIENT, getClientById: () => ({ ...CLIENT, revoked: restriction === 'revoked',
+        ...(restriction === 'expired' ? { expires_at: '2000-01-01T00:00:00Z' } : {}) }),
+      getGrants: () => restriction === 'grant' ? [] : [GRANT] },
+      capabilities: { get: () => cap, permits: () => restriction !== 'host' },
+      connections: { get: () => ({ ...CONN, paused: restriction === 'paused',
+        capability_states: { [CAP.id]: { status: restriction === 'disabled' || restriction === 'unsupported' ? restriction : 'needs_auth' } } }) },
+    });
+    expect((await invoke(REQ, svc, OPTS, caller)).outcome).toBe('error');
+    expect(svc.dispatch.dispatch).not.toHaveBeenCalled();
+  });
+});
+
 describe('invoke() schema enforcement and current policy', () => {
+  it('validates independent schemas with reused IDs and local references', async () => {
+    for (const type of ['string', 'number']) {
+      const input = { $id: 'urn:owngate:test:invocation-input', type: 'object',
+        definitions: { value: { type } }, properties: { value: { $ref: '#/definitions/value' } }, required: ['value'] };
+      const svc = makeServices({ capabilities: { get: () => ({ ...CAP, input }) } });
+      const valid = type === 'string' ? 'value' : 42;
+      expect((await invoke({ ...REQ, input: { value: valid } }, svc, OPTS)).error).toBeNull();
+      expect((await invoke({ ...REQ, input: { value: type === 'string' ? 42 : 'value' } }, svc, OPTS)).error?.code).toBe('INVALID_PARAMS');
+    }
+  });
+
+  it('does not resolve references from schemas validated by earlier invocations', () => {
+    const id = 'urn:owngate:test:foreign-invocation-input';
+    expect(validateCapabilityInput({ ...CAP, input: { $id: id, type: 'string' } }, 'value')).toBeUndefined();
+    expect(() => validateCapabilityInput({ ...CAP, input: { $ref: id } }, 'value')).toThrow(/resolve reference/);
+  });
+
   it('rejects malformed parameters before dispatching', async () => {
     const svc = makeServices({ capabilities: { get: () => ({ ...CAP, input: {
       type: 'object', properties: { limit: { type: 'integer', minimum: 1 } }, required: ['limit'], additionalProperties: false,
@@ -1011,6 +1331,122 @@ describe('trusted durable callers and dispatch-time authorization', () => {
     expect(services.dispatch.dispatch).not.toHaveBeenCalled();
   });
 
+  it.each(['first', 'second', 'both'] as const)('isolates %s caller cancellation in a queued shared query', async cancelled => {
+    let finish!: (value: ResultEnvelope) => void;
+    const blocked = new Promise<ResultEnvelope>(resolve => { finish = resolve; });
+    const services = makeServices();
+    const response = await services.dispatch.dispatch(CONN, CAP, {});
+    vi.mocked(services.dispatch.dispatch).mockClear().mockImplementationOnce(() => blocked);
+    const blocker = invoke({ ...REQ, input: { blocker: true }, no_cache: true }, services, OPTS);
+    await vi.waitFor(() => expect(services.dispatch.dispatch).toHaveBeenCalledTimes(1));
+    const firstController = new AbortController();
+    const secondController = new AbortController();
+    const first = invoke({ ...REQ, no_cache: true }, services, { ...OPTS, signal: firstController.signal });
+    const second = invoke({ ...REQ, no_cache: true }, services, { ...OPTS, signal: secondController.signal });
+    if (cancelled !== 'second') firstController.abort();
+    if (cancelled !== 'first') secondController.abort();
+    finish(response);
+    await blocker;
+    const results = await Promise.all([first, second]);
+    expect(results[0]!.outcome).toBe(cancelled === 'second' ? 'success' : 'error');
+    expect(results[1]!.outcome).toBe(cancelled === 'first' ? 'success' : 'error');
+    for (const result of results.filter(result => result.outcome === 'error')) {
+      expect(result.error?.code).toBe('CAPABILITY_DISABLED');
+      expect(result.data).toBeNull();
+    }
+    expect(services.dispatch.dispatch).toHaveBeenCalledTimes(cancelled === 'both' ? 1 : 2);
+  });
+
+  it('keeps an active shared execution until its last caller cancels and drains before replacement', async () => {
+    const services = makeServices();
+    const response = await services.dispatch.dispatch(CONN, CAP, {});
+    let release!: (value: ResultEnvelope) => void;
+    let executionSignal!: AbortSignal;
+    vi.mocked(services.dispatch.dispatch).mockClear().mockImplementationOnce((_connection, _capability, _input, signal) => {
+      executionSignal = signal!;
+      return new Promise(resolve => { release = resolve; });
+    });
+    const plugin = { plugin_id: 'example/query', release_digest: 'e'.repeat(64) };
+    response.source.plugin = plugin;
+    const capture = vi.fn(), observe = vi.fn();
+    const firstController = new AbortController(), secondController = new AbortController();
+    const first = invoke({ ...REQ, no_cache: true }, services, { ...OPTS, signal: firstController.signal,
+      onAuthorizedResult: capture, onInvocationResult: observe });
+    const second = invoke({ ...REQ, no_cache: true }, services, { ...OPTS, signal: secondController.signal });
+    await vi.waitFor(() => expect(services.dispatch.dispatch).toHaveBeenCalledTimes(1));
+    firstController.abort();
+    expect(executionSignal.aborted).toBe(false);
+    secondController.abort();
+    expect(executionSignal.aborted).toBe(true);
+    const replacement = invoke({ ...REQ, no_cache: true }, services, OPTS);
+    await Promise.resolve();
+    expect(services.dispatch.dispatch).toHaveBeenCalledTimes(1);
+    release(response);
+    const results = await Promise.all([first, second, replacement]);
+    expect(results[0]!.error?.code).toBe('CAPABILITY_DISABLED');
+    expect(results[1]!.error?.code).toBe('CAPABILITY_DISABLED');
+    expect(results[2]!.outcome).toBe('success');
+    for (const result of results.slice(0, 2)) {
+      expect(result.data).toBeNull();
+      expect(result.source.plugin).toEqual(plugin);
+    }
+    expect(capture).not.toHaveBeenCalled();
+    expect(observe).not.toHaveBeenCalled();
+    expect(services.dispatch.dispatch).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(services.dispatch.dispatch).mock.calls[1]![3]!.aborted).toBe(false);
+  });
+
+  it('does not deliver a shared upstream error to a caller cancelled before dispatch', async () => {
+    let finish!: (value: ResultEnvelope) => void;
+    const blocked = new Promise<ResultEnvelope>(resolve => { finish = resolve; });
+    const services = makeServices();
+    const response = await services.dispatch.dispatch(CONN, CAP, {});
+    vi.mocked(services.dispatch.dispatch).mockClear().mockImplementationOnce(() => blocked)
+      .mockResolvedValueOnce({ ...response, status: 'needs_reauth', outcome: 'error', data: null,
+        error: { code: 'AUTH_EXPIRED', message: 'Session expired', retryable: false } });
+    const blocker = invoke({ ...REQ, input: { blocker: true }, no_cache: true }, services, OPTS);
+    await vi.waitFor(() => expect(services.dispatch.dispatch).toHaveBeenCalledTimes(1));
+    const controller = new AbortController();
+    const capture = vi.fn();
+    const observe = vi.fn();
+    const first = invoke({ ...REQ, no_cache: true }, services, { ...OPTS, signal: controller.signal,
+      onAuthorizedResult: capture, onInvocationResult: observe });
+    const second = invoke({ ...REQ, no_cache: true }, services, OPTS);
+    controller.abort();
+    finish(response);
+    await blocker;
+    const results = await Promise.all([first, second]);
+    expect(results[0]!.error?.code).toBe('CAPABILITY_DISABLED');
+    expect(results[1]!.error?.code).toBe('AUTH_EXPIRED');
+    expect(capture).not.toHaveBeenCalled();
+    expect(observe).not.toHaveBeenCalled();
+    expect(services.dispatch.dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a shared queued query eligible when one client loses authorization', async () => {
+    let finish!: (value: ResultEnvelope) => void;
+    const blocked = new Promise<ResultEnvelope>(resolve => { finish = resolve; });
+    let revoked = false;
+    const services = makeServices({ auth: {
+      getClient: hash => hash === 'hash-good' ? { ...CLIENT, revoked } : { ...CLIENT, id: 'client-2' },
+      getGrants: id => [{ ...GRANT, client_id: id }],
+    } });
+    const response = await services.dispatch.dispatch(CONN, CAP, {});
+    vi.mocked(services.dispatch.dispatch).mockClear().mockImplementationOnce(() => blocked);
+    const blocker = invoke({ ...REQ, input: { blocker: true }, no_cache: true }, services, OPTS);
+    await vi.waitFor(() => expect(services.dispatch.dispatch).toHaveBeenCalledTimes(1));
+    const first = invoke({ ...REQ, no_cache: true }, services, OPTS);
+    const second = invoke({ ...REQ, token: 'second-token', no_cache: true }, services, OPTS);
+    revoked = true;
+    finish(response);
+    await blocker;
+    const results = await Promise.all([first, second]);
+    expect(results[0]!.error?.code).toBe('CLIENT_REVOKED');
+    expect(results[0]!.data).toBeNull();
+    expect(results[1]!.data).toEqual({ balance: 42 });
+    expect(services.dispatch.dispatch).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['revoked', 'paused', 'cancelled'] as const)('rechecks %s after waiting in the connection queue', async (change) => {
     let finish!: (value: ResultEnvelope) => void;
     const blocked = new Promise<ResultEnvelope>((resolve) => { finish = resolve; });
@@ -1035,37 +1471,6 @@ describe('trusted durable callers and dispatch-time authorization', () => {
     const result = await queued;
     expect(result.error?.code).toBe(change === 'revoked' ? 'CLIENT_REVOKED' : 'CAPABILITY_DISABLED');
     expect(services.dispatch.dispatch).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('connection role authorization', () => {
-  it('defaults to user and denies admin-only capabilities even for a trusted server admin', async () => {
-    const services = makeServices({ capabilities: { get: () => ({ ...CAP, roles: ['admin'] }) } });
-    expect((await invoke(REQ, services, OPTS)).error?.code).toBe('PERMISSION_DENIED');
-    expect((await invoke(REQ, services, OPTS, { kind: 'admin', user_id: 'server-admin', verify: true })).error?.code).toBe('PERMISSION_DENIED');
-    expect(services.dispatch.dispatch).not.toHaveBeenCalled();
-  });
-
-  it('allows an explicitly configured admin account and blocks an empty role allowlist', async () => {
-    const services = makeServices({ capabilities: { get: () => ({ ...CAP, roles: ['admin'] }) },
-      connections: { get: () => ({ ...CONN, config: { role: 'admin' } }) } });
-    expect((await invoke(REQ, services, OPTS)).outcome).toBe('success');
-    services.capabilities.get = () => ({ ...CAP, roles: [] });
-    expect((await invoke(REQ, services, OPTS)).error?.code).toBe('PERMISSION_DENIED');
-  });
-
-  it('rechecks the role after an asynchronous cached read', async () => {
-    let connection = { ...CONN, config: { role: 'admin' } };
-    const services = makeServices({ capabilities: { get: () => ({ ...CAP, roles: ['admin'] }) }, connections: { get: () => connection } });
-    services.cache.get = async () => {
-      connection = { ...connection, config: { role: 'user' } };
-      return { envelope: { status: 'ok', outcome: 'success', data: { balance: 9 }, error: null, fields: {},
-        source: { connection_id: CONN.id, connection_label: CONN.label, capability_id: CAP.id, support: CAP.support },
-        data_time: new Date().toISOString(), queried_at: new Date().toISOString(), cache: null, warnings: [] },
-      cached_at: new Date().toISOString(), expires_at: new Date(Date.now() + 10000).toISOString(), ttl: 10 };
-    };
-    expect((await invoke(REQ, services, OPTS)).error?.code).toBe('PERMISSION_DENIED');
-    expect(services.dispatch.dispatch).not.toHaveBeenCalled();
   });
 });
 

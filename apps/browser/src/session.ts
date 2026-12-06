@@ -1,12 +1,15 @@
 // Session manager: wraps BrowserPool + XvfbManager, manages screencast stream tokens.
 
 import { randomBytes } from 'node:crypto'
+import { lstat, rm } from 'node:fs/promises'
+import { dirname, resolve, sep } from 'node:path'
 import {
   BrowserPool,
   XvfbManager,
   ProxyCredentialStore,
   EgressController,
   InvalidConnectionIdError,
+  assertConnectionId,
   checkLoginOnce,
   waitForLogin,
 } from '@owngate/browser-runtime'
@@ -114,6 +117,47 @@ export class SessionManager {
     await this.getPool().close(connectionId)
     await this.egress?.revoke(connectionId)
     this.proxyCredentials.delete(connectionId)
+  }
+
+  /**
+   * Close any active browser session and delete `<profilesDir>/<connectionId>`.
+   * Rejects invalid connection ids before touching the filesystem.
+   */
+  async deleteProfile(connectionId: string): Promise<{ removed: boolean }> {
+    this.assertOpen()
+    assertConnectionId(connectionId)
+    const profileDir = this.resolveProfilePath(connectionId)
+    await this.closeSession(connectionId)
+    const removed = await this.removeProfileDir(profileDir)
+    return { removed }
+  }
+
+  /** Resolve `<profilesDir>/<connectionId>` and enforce containment under `profilesDir`. */
+  protected resolveProfilePath(connectionId: string): string {
+    assertConnectionId(connectionId)
+    const root = resolve(this.profilesDir)
+    const target = resolve(root, connectionId)
+    if (!target.startsWith(root + sep) || dirname(target) !== root) {
+      throw new Error('profile path escapes the profiles root')
+    }
+    return target
+  }
+
+  /** Remove the profile directory if present. Protected so tests can observe or override. */
+  protected async removeProfileDir(profileDir: string): Promise<boolean> {
+    try {
+      await lstat(profileDir)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
+    }
+    try {
+      await rm(profileDir, { recursive: true, force: false })
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
+    }
   }
 
   /**
@@ -359,7 +403,7 @@ export class SessionManager {
     if (this.pool) return this.pool
     const options: BrowserPoolOptions = {
       ...(this.options.idleTimeoutMs !== undefined ? { idleTimeoutMs: this.options.idleTimeoutMs } : {}),
-      ...(this.egressProxyServer !== undefined
+      ...(this.egressProxyServer
         ? {
             proxy: {
               proxyServer: this.egressProxyServer,

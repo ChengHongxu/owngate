@@ -1,12 +1,31 @@
 import { z } from 'zod';
-import type { DomainService } from './service.js';
+import {
+  DEFAULT_MIN_SYNC_INTERVAL_MS,
+  syncIntervalError,
+  type DomainService,
+} from './service.js';
 import { DomainError } from './contract.js';
 
 const id = z.string().min(1).max(200);
 export const subscriptionSourceSchema = z.object({
-  connection_id: id, connector_id: id, operation: id.optional(), config: z.record(z.unknown()).optional(),
+  connection_id: id,
+  connector_id: id,
+  operation: id.optional(),
+  capability_id: id.optional(),
+  config: z.record(z.unknown()).optional(),
 }).strict();
-export const domainCommand = z.discriminatedUnion('action', [
+export function createDomainCommand(
+  minIntervalMs: number = DEFAULT_MIN_SYNC_INTERVAL_MS,
+) {
+  const intervalSchema = z
+    .number()
+    .int()
+    .min(
+      minIntervalMs,
+      `同步间隔不能小于 ${Math.ceil(minIntervalMs / 1000)} 秒（${minIntervalMs}ms）`,
+    )
+    .optional();
+  return z.discriminatedUnion('action', [
   z.object({ action: z.literal('discover') }).strict(),
   z
     .object({ action: z.literal('list'), connection_id: id.optional() })
@@ -17,7 +36,7 @@ export const domainCommand = z.discriminatedUnion('action', [
       connection_id: id,
       connector_id: id,
       operation: id,
-      input: z.record(z.unknown()).default({}),
+      input: z.unknown().default({}),
       request_key: id.optional(),
       no_cache: z.boolean().default(false),
       resource_id: id.optional(),
@@ -29,30 +48,14 @@ export const domainCommand = z.discriminatedUnion('action', [
       connection_id: id.optional(),
       connector_id: id.optional(),
       operation: id.optional(),
+      capability_id: id.optional(),
       sources: z.array(subscriptionSourceSchema).min(1).max(50).optional(),
       label: z.string().trim().min(1).max(200).optional(),
+      description: z.string().trim().max(1000).optional(),
       config: z.record(z.unknown()).optional(),
-      interval_ms: z.number().int().min(1000).optional(),
+      interval_ms: intervalSchema,
       contains: z.string().max(1000).optional(),
       author: z.string().max(200).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('open_conversation'),
-      connection_id: id,
-      connector_id: id,
-      label: z.string().trim().min(1).max(200).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('attachment'),
-      connection_id: id,
-      connector_id: id,
-      name: z.string().min(1).max(200),
-      mime: z.string().min(1).max(200),
-      base64: z.string().max(1400000),
     })
     .strict(),
   z.object({ action: z.literal('read'), resource_id: id }).strict(),
@@ -61,7 +64,7 @@ export const domainCommand = z.discriminatedUnion('action', [
       action: z.literal('submit'),
       resource_id: id,
       operation: id,
-      input: z.record(z.unknown()).default({}),
+      input: z.unknown().default({}),
       request_key: id.optional(),
     })
     .strict(),
@@ -93,14 +96,6 @@ export const domainCommand = z.discriminatedUnion('action', [
     .strict(),
   z
     .object({
-      action: z.literal('transfer'),
-      from: id,
-      to: id,
-      request_key: id,
-    })
-    .strict(),
-  z
-    .object({
       action: z.literal('feed_token'),
       resource_id: id,
       label: z.string().trim().min(1).max(100).optional(),
@@ -113,9 +108,10 @@ export const domainCommand = z.discriminatedUnion('action', [
       patch: z
         .object({
           label: z.string().trim().min(1).max(200).optional(),
+          description: z.string().trim().max(1000).optional(),
           contains: z.string().max(1000).optional(),
           author: z.string().max(200).optional(),
-          interval_ms: z.number().int().min(1000).optional(),
+          interval_ms: intervalSchema,
           feed_enabled: z.boolean().optional(),
           sources: z.array(subscriptionSourceSchema).min(1).max(50).optional(),
         })
@@ -126,16 +122,53 @@ export const domainCommand = z.discriminatedUnion('action', [
     .object({ action: z.literal('delete_subscription'), resource_id: id })
     .strict(),
   z.object({ action: z.literal('revoke_feed'), token_id: id }).strict(),
-]);
+  ]);
+}
+export const domainCommand = createDomainCommand(DEFAULT_MIN_SYNC_INTERVAL_MS);
+export type DomainCommand = z.infer<typeof domainCommand>;
 
 /** Transport-independent application entry point. Both MCP and HTTP call here. */
 export class DomainApplication {
-  constructor(readonly service: DomainService) {}
+  readonly commandSchema: ReturnType<typeof createDomainCommand>;
+  constructor(readonly service: DomainService) {
+    this.commandSchema = createDomainCommand(service.minSyncIntervalMs);
+  }
+  parseCommand(input: unknown): DomainCommand {
+    const parsed = this.commandSchema.safeParse(input);
+    if (parsed.success) return parsed.data;
+    if (
+      parsed.error.issues.length > 0 &&
+      parsed.error.issues.every(
+        (issue) => issue.path[issue.path.length - 1] === 'interval_ms',
+      )
+    ) {
+      const raw =
+        input && typeof input === 'object'
+          ? (input as Record<string, unknown>)
+          : undefined;
+      const patch =
+        raw?.['patch'] && typeof raw['patch'] === 'object'
+          ? (raw['patch'] as Record<string, unknown>)
+          : undefined;
+      const candidate = raw?.['interval_ms'] ?? patch?.['interval_ms'];
+      throw syncIntervalError(
+        this.service.minSyncIntervalMs,
+        typeof candidate === 'number' ? candidate : undefined,
+      );
+    }
+    throw new DomainError('COMMAND_INVALID');
+  }
+  /** Project native operation acceptance into the gateway task contract. */
+  async submitTask(owner: string, input: unknown): Promise<import('@owngate/core').TaskTicket> {
+    const c = this.parseCommand(input);
+    if (c.action !== 'invoke') throw new DomainError('COMMAND_INVALID');
+    const ticket = await this.service.invoke(owner, c.connection_id, c.connector_id,
+      c.operation, c.input, c.request_key, c.no_cache, c.resource_id);
+    return { task_id: ticket.id, status: 'pending', resource_id: ticket.resource_id };
+  }
   async call(owner: string, input: unknown): Promise<unknown> {
-    const parsed = domainCommand.safeParse(input);
-    if (!parsed.success) throw new DomainError('COMMAND_INVALID');
     // Parsing supplies defaults and rejects unknown keys before domain dispatch.
-    const c = parsed.data;
+    const c = this.parseCommand(input);
     switch (c['action']) {
       case 'discover':
         return this.service.discover(owner);
@@ -156,20 +189,6 @@ export class DomainApplication {
         const { action, ...body } = c;
         return this.service.subscribe(owner, body);
       }
-      case 'open_conversation':
-        return this.service.openConversation(
-          owner,
-          c.connection_id,
-          c.connector_id,
-          c.label,
-        );
-      case 'attachment':
-        return this.service.create(owner, {
-          connection_id: c.connection_id,
-          connector_id: c.connector_id,
-          kind: 'attachment',
-          config: { name: c.name, mime: c.mime, base64: c.base64 },
-        });
       case 'read':
         return this.service.read(owner, c['resource_id']);
       case 'submit':
@@ -200,13 +219,6 @@ export class DomainApplication {
       case 'enable':
         await this.service.setEnabled(owner, c['resource_id'], c['enabled']);
         return { ok: true };
-      case 'transfer':
-        return this.service.transfer(
-          owner,
-          c['from'],
-          c['to'],
-          c['request_key'],
-        );
       case 'feed_token':
         return this.service.feedToken(owner, c['resource_id'], c.label);
       case 'update_subscription':

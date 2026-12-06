@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { operationCapability } from '@owngate/connector-runtime/domains'
 import type { Envelope, ResultPresentation } from '../src/lib/api'
 import { ResultData } from '../src/components/ResultData'
 import { buildResultView, MAX_VISIBLE_ROWS, presentationPath, safeResultLink, type CollectionNode, type ResultNode, type ValueNode } from '../src/lib/result-presentation'
@@ -21,6 +22,26 @@ function collection(nodes: ResultNode[]): CollectionNode {
 }
 
 describe('declarative result presentation', () => {
+  it('renders native operation metadata through the ordinary capability consumer', () => {
+    const capability = operationCapability({
+      id: 'entries.read', domain: 'query', execution: 'request', effect: 'read',
+      idempotency: 'none', cancel: 'local', concurrency: 'resource', runtime: 'fixture',
+      input: { type: 'object' }, output: { type: 'object', properties: { rows: { type: 'array',
+        items: { type: 'object', properties: { score: { type: 'number' } } } } } },
+      cache: null, retry: { max_attempts: 1, delay_ms: 100 }, features: [],
+      presentation: { type: 'table', items: 'rows', columns: [{ path: 'score', label: '得分', format: 'number' }], max_rows: 1 },
+    })
+    const result = envelope({ rows: [{ score: 0 }, { score: 2 }] })
+    const view = buildResultView(result, capability.output, capability.presentation)
+    expect(collection(view.nodes)).toMatchObject({ mode: 'table', shown: 1, total: 2, canExpand: true })
+    expect(values(view.nodes)).toEqual(expect.arrayContaining([expect.objectContaining({ label: '得分', text: '0' })]))
+    const html = renderToStaticMarkup(createElement(ResultData, {
+      envelope: result, schema: capability.output, presentation: capability.presentation,
+    }))
+    expect(html).toContain('得分')
+    expect(html).toContain('0')
+  })
+
   it('uses schema labels and explicit prominence while runtime units override even with an empty string', () => {
     const schema = { type: 'object', properties: { credits: { type: 'number', title: '可用点数', 'x-unit': 'USD', 'x-sensitivity': 'financial' } } }
     for (const unit of ['', 'quota', 'CNY']) {

@@ -1,10 +1,17 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { generateKeyPairSync } from 'node:crypto';
+import { createPluginPackage, readPluginSource } from '@owngate/connector-runtime';
 import { buildServer } from '../src/main.js';
 import { adminWithStepUp, tempDbPath, type AdminSession } from './helpers/admin.js';
+import { FIXTURE_CONNECTORS_DIR } from './helpers/reference-connectors.js';
 import type { ResultEnvelope } from '@owngate/core';
-import type { ComparisonResult } from '../src/comparisons/service.js';
 
+describe.each(['builtin', 'packaged', 'migrated'] as const)('New API connector mode: %s', (mode) => {
+const packaged = mode === 'packaged';
 const temp = tempDbPath('owngate-newapi-full-');
 let server: Awaited<ReturnType<typeof buildServer>>;
 let upstream: Server;
@@ -12,29 +19,60 @@ let origin: string;
 let admin: AdminSession;
 let userId: string;
 let adminId: string;
-let failingId: string;
+const connectorId = mode === 'builtin' ? 'newapi' : 'owngate/newapi:newapi';
+const emptyConnectors = mkdtempSync(join(tmpdir(), 'owngate-newapi-connectors-'));
+const keys = generateKeyPairSync('ed25519');
+const serverOptions = () => ({ dbPath: temp.path, connectorsDir: packaged ? emptyConnectors : FIXTURE_CONNECTORS_DIR,
+  ...(mode !== 'builtin' ? { pluginTrustedKeys: { owngate: [keys.publicKey] } } : {}) });
+let statusReply: { status: number; body: unknown } | undefined;
 const requests: Array<{ path: string; method: string; user: string; query: URLSearchParams }> = [];
 const TIME = 1793664000;
 const PAT = 'fixture-newapi-management-pat';
 const SITE_KEY = 'fixture-must-never-expose-channel-key';
 
-async function connection(role: 'user' | 'admin', user: string, unit = 'unknown') {
+async function connection(user: string) {
   const created = await server.app.inject({ method: 'POST', url: '/admin/connections', headers: admin.headers,
-    payload: { connector_id: 'newapi', label: `Fixture ${user}`, config: { base_url: origin, user_id: user, role, channel_balance_unit: unit, quota_per_unit: 1000 } } });
+    payload: { connector_id: mode === 'migrated' ? 'newapi' : connectorId, label: `Fixture ${user}`, config: { base_url: origin, user_id: user, quota_per_unit: 1000 } } });
   expect(created.statusCode).toBe(201);
   const id = created.json().id as string;
   const credentials = await server.app.inject({ method: 'PUT', url: `/admin/connections/${id}/credentials`, headers: admin.headers, payload: { credentials: { access_token: PAT } } });
   expect(credentials.statusCode).toBe(200); expect(credentials.json().verified).toBe(user !== 'failing');
+  if (mode === 'migrated') {
+    const issued = await server.app.inject({ method: 'POST', url: '/admin/clients', headers: admin.headers, payload: { label: `Migration ${user}` } });
+    expect(issued.statusCode).toBe(201);
+    const granted = await server.app.inject({ method: 'POST', url: '/admin/grants', headers: admin.headers, payload: {
+      client_id: issued.json().id, connection_id: id, capabilities: ['account.balance'],
+    } });
+    expect(granted.statusCode).toBe(201);
+    const paused = await server.app.inject({ method: 'PATCH', url: `/admin/connections/${id}/state`, headers: admin.headers, payload: { paused: true } });
+    expect(paused.statusCode, paused.body).toBe(200);
+    const before = (await server.db.rawQuery('SELECT * FROM connections WHERE id=?', [id]))[0]!;
+    const beforeCredentials = await server.db.listCredentials(id);
+    const beforeGrants = await server.db.rawQuery('SELECT * FROM grants WHERE connection_id=?', [id]);
+    const preview = await server.app.inject({ method: 'POST', url: '/admin/connection-migration-plans', headers: admin.headers, payload: { connection_id: id, target_connector_id: connectorId } });
+    expect(preview.statusCode, preview.body).toBe(200);
+    const migrated = await server.app.inject({ method: 'POST', url: `/admin/connection-migration-plans/${preview.json().planId}/apply`, headers: admin.headers, payload: { digest: preview.json().digest } });
+    expect(migrated.statusCode, migrated.body).toBe(200);
+    const after = (await server.db.rawQuery('SELECT * FROM connections WHERE id=?', [id]))[0]!;
+    expect(after).toMatchObject({ ...before, connector_id: connectorId, updated_at: migrated.json().updated_at, capability_states: expect.any(String) });
+    expect(server.services.connections.get(id)?.paused).toBe(true);
+    expect(await server.db.listCredentials(id)).toEqual(beforeCredentials);
+    expect(await server.db.rawQuery('SELECT * FROM grants WHERE connection_id=?', [id])).toEqual(beforeGrants);
+    const resumed = await server.app.inject({ method: 'PATCH', url: `/admin/connections/${id}/state`, headers: admin.headers, payload: { paused: false } });
+    expect(resumed.statusCode, resumed.body).toBe(200);
+    const beforeReads = requests.length;
+    const result = await server.app.inject({ method: 'POST', url: '/api/invoke', headers: { authorization: `Bearer ${issued.json().token}` }, payload: { connection_id: id, capability_id: 'account.balance', input: {}, no_cache: true } });
+    expect(result.json().outcome, result.body).toBe(user === 'failing' ? 'error' : 'success');
+    expect(requests.length).toBeGreaterThan(beforeReads);
+    expect(result.body).not.toContain(PAT); expect(result.body).not.toContain(SITE_KEY);
+    if (user !== 'failing') expect(result.json().source.plugin).toEqual({ plugin_id: 'owngate/newapi', release_digest: preview.json().release_digest });
+  }
   return id;
 }
 async function verify(id: string, capabilityId: string, input: unknown = {}) {
   const response = await server.app.inject({ method: 'POST', url: `/admin/connections/${id}/verify`, headers: admin.headers, payload: { capability_id: capabilityId, input } });
   expect(response.statusCode).toBe(200);
   return response.json().results[capabilityId] as ResultEnvelope | undefined;
-}
-async function reconcile() {
-  const response = await server.app.inject({ method: 'POST', url: `/admin/connections/${adminId}/views/channel-upstreams/run`, headers: admin.headers, payload: { input: { page: 1, page_size: 20 } } });
-  expect(response.statusCode).toBe(200); return response.json() as ComparisonResult;
 }
 beforeAll(async () => {
   upstream = createServer((request, response) => {
@@ -44,6 +82,7 @@ beforeAll(async () => {
     response.setHeader('content-type', 'application/json');
     const send = (data: unknown) => response.end(JSON.stringify({ success: true, data }));
     if (request.headers.authorization !== `Bearer ${PAT}` || user === 'failing') { response.statusCode = 401; return response.end(JSON.stringify({ success: false })); }
+    if (url.pathname === '/api/status' && statusReply) { if (statusReply.status === 0) return response.destroy(); response.statusCode = statusReply.status; return response.end(JSON.stringify(statusReply.body)); }
     if (url.pathname === '/api/user/self') return send({ quota: 7000, used_quota: 3000, request_count: 42, username: `User ${user}`, email: 'private@example.invalid', access_token: SITE_KEY, password: SITE_KEY });
     if (url.pathname === '/api/user/models') return send(['gpt-fixture']);
     if (url.pathname === '/api/pricing') return send([{ model_name: 'gpt-fixture', model_price: 0.02, model_ratio: 1, completion_ratio: 2, quota_type: 0, enable_groups: ['default'], private_config: SITE_KEY }]);
@@ -57,24 +96,33 @@ beforeAll(async () => {
   });
   await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', done));
   origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
-  server = await buildServer({ dbPath: temp.path }); admin = await adminWithStepUp(server.app);
-  userId = await connection('user', 'user'); adminId = await connection('admin', 'admin'); failingId = await connection('user', 'failing');
+  vi.stubEnv('HTTP_PRIVATE_ORIGINS', origin);
+  server = await buildServer(serverOptions()); admin = await adminWithStepUp(server.app);
+  if (mode !== 'builtin') {
+    const files = await readPluginSource(join(FIXTURE_CONNECTORS_DIR, 'newapi'));
+    const archive = createPluginPackage(files, { signingKey: keys.privateKey });
+    const preview = await server.app.inject({ method: 'POST', url: '/admin/plugin-plans', headers: admin.headers, payload: { archive_base64: archive.toString('base64'), enabled_capabilities: [] } });
+    expect(preview.statusCode, preview.body).toBe(200);
+    const selected = await server.app.inject({ method: 'POST', url: '/admin/plugin-plans', headers: admin.headers, payload: { archive_base64: archive.toString('base64'), enabled_capabilities: preview.json().operations.filter((operation: { eligible: boolean }) => operation.eligible).map((operation: { id: string }) => operation.id) } });
+    expect(selected.statusCode, selected.body).toBe(200);
+    const installed = await server.app.inject({ method: 'POST', url: `/admin/plugin-plans/${selected.json().planId}/apply`, headers: admin.headers, payload: { digest: selected.json().digest } });
+    expect(installed.statusCode, installed.body).toBe(201);
+    if (packaged) expect(server.connectorRegistry.getManifest('newapi')).toBeUndefined();
+  }
+  userId = await connection('user'); adminId = await connection('admin');
 });
-afterAll(async () => { await server?.app.close(); if (upstream) await new Promise<void>((done) => upstream.close(() => done())); temp.cleanup(); });
+afterAll(async () => { try { await server?.app.close(); if (upstream) await new Promise<void>((done) => upstream.close(() => done())); temp.cleanup(); rmSync(emptyConnectors, { recursive: true, force: true }); } finally { vi.unstubAllEnvs(); } });
 
-describe('New API public endpoint contracts and role boundary', () => {
-  it('filters admin capabilities from ordinary connections and blocks both admin and token invocation before HTTP', async () => {
-    const caps = await server.app.inject({ method: 'GET', url: `/admin/capabilities?connector_id=newapi&connection_id=${userId}`, headers: admin.headers });
+describe('New API public endpoint contracts and grant boundary', () => {
+  it('exposes all declared capabilities uniformly and enforces client token grants before HTTP', async () => {
+    const caps = await server.app.inject({ method: 'GET', url: `/admin/capabilities?connector_id=${encodeURIComponent(connectorId)}&connection_id=${userId}`, headers: admin.headers });
     const names = caps.json().capabilities.map((cap: { id: string }) => cap.id) as string[];
-    expect(names).toContain('model.prices'); expect(names).not.toContain('channel.list'); expect(names).not.toContain('admin.users');
+    expect(names).toContain('model.prices'); expect(names).toContain('channel.list'); expect(names).toContain('admin.users');
     const before = requests.length;
-    const denied = await server.app.inject({ method: 'POST', url: '/admin/invoke', headers: admin.headers, payload: { connection_id: userId, capability_id: 'channel.list', input: {} } });
-    expect(denied.json().outcome).toBe('error'); expect(requests).toHaveLength(before);
-    const issued = await server.app.inject({ method: 'POST', url: '/admin/clients', headers: admin.headers, payload: { label: 'Role boundary client' } });
-    await server.app.inject({ method: 'POST', url: '/admin/grants', headers: admin.headers, payload: { client_id: issued.json().id, connection_id: userId, capabilities: ['*'] } });
+    const issued = await server.app.inject({ method: 'POST', url: '/admin/clients', headers: admin.headers, payload: { label: 'Grant boundary client' } });
+    await server.app.inject({ method: 'POST', url: '/admin/grants', headers: admin.headers, payload: { client_id: issued.json().id, connection_id: userId, capabilities: ['account.balance'] } });
     const tokenDenied = await server.app.inject({ method: 'POST', url: '/api/invoke', headers: { authorization: `Bearer ${issued.json().token}` }, payload: { connection_id: userId, capability_id: 'channel.list', input: {} } });
-    expect(tokenDenied.json().outcome).toBe('error'); expect(requests).toHaveLength(before);
-    expect((await server.app.inject({ method: 'GET', url: `/admin/connections/${userId}/views/channel-upstreams/links`, headers: admin.headers })).statusCode).toBe(403);
+    expect(tokenDenied.json().outcome).toBe('error'); expect(tokenDenied.json().error?.code).toBe('PERMISSION_DENIED'); expect(requests).toHaveLength(before);
   });
   it('executes every declared read endpoint against official response fixtures, applying defaults and safe projection', async () => {
     const inputs: Record<string, Record<string, unknown>> = {
@@ -82,7 +130,7 @@ describe('New API public endpoint contracts and role boundary', () => {
       'channel.balance': { channel_id: 1 }, 'admin.logs': { start_timestamp: TIME - 3600, end_timestamp: TIME, channel_id: 1, model_name: 'gpt/a&scope=all' },
       'admin.usage': { start_timestamp: TIME - 3600, end_timestamp: TIME },
     };
-    const manifest = server.connectorRegistry.getManifest('newapi')!;
+    const manifest = server.connectorRegistry.getManifest(connectorId)!;
     for (const cap of Object.values(manifest.compiled.capabilities)) {
       const result = await verify(adminId, cap.id, inputs[cap.id] ?? {});
       expect(result, cap.id).toBeDefined(); expect(result!.outcome, cap.id).toBe('success');
@@ -103,53 +151,33 @@ describe('New API public endpoint contracts and role boundary', () => {
   });
 });
 
-describe('explicit channel mappings and partial reconciliation', () => {
-  it('does not guess upstreams and saves only a verified channel and explicitly selected existing balance connection', async () => {
-    const initial = await reconcile(); expect(initial.outcome).toBe('partial'); expect(initial.rows.every((row) => row.comparison.status === 'unlinked')).toBe(true);
-    const beforeInvalidIds = requests.length;
-    for (const itemId of ['01', '+1', '1.0', 'NaN', '9007199254740992']) {
-      const rejected = await server.app.inject({ method: 'PUT', url: `/admin/connections/${adminId}/views/channel-upstreams/links/${encodeURIComponent(itemId)}`, headers: admin.headers, payload: { target_connection_id: userId } });
-      expect(rejected.statusCode, itemId).toBe(400);
-    }
-    expect(requests).toHaveLength(beforeInvalidIds);
-    for (const [channelId, upstreamId] of [['1', userId], ['2', failingId]]) {
-      const saved = await server.app.inject({ method: 'PUT', url: `/admin/connections/${adminId}/views/channel-upstreams/links/${channelId}`, headers: admin.headers, payload: { target_connection_id: upstreamId } });
-      expect(saved.statusCode, saved.body).toBe(200); expect(saved.json().target_connection_id).toBe(upstreamId);
-    }
-    const invalid = await server.app.inject({ method: 'PUT', url: `/admin/connections/${adminId}/views/channel-upstreams/links/1`, headers: admin.headers, payload: { target_connection_id: adminId } });
-    expect(invalid.statusCode).toBe(400);
-    const links = await server.db.rawQuery('SELECT * FROM comparison_links'); expect(links).toHaveLength(2);
-    expect(JSON.stringify(links)).not.toContain(PAT); expect(JSON.stringify(links)).not.toContain(SITE_KEY);
+describe('quota ratio discovery', () => {
+  it('discovers quota ratios only for converting capabilities and preserves raw units for invalid or failed discovery', async () => {
+    const current = server.services.connections.get(userId)!;
+    const { quota_per_unit: _ratio, ...config } = current.config;
+    await server.app.inject({ method: 'PATCH', url: `/admin/connections/${userId}`, headers: admin.headers, payload: { config } });
+    try {
+      statusReply = { status: 200, body: { data: { quota_per_unit: 2000 } } };
+      for (const [capability, field, expected] of [['account.balance', 'quota', 3.5], ['account.usage', 'used_quota', 1.5], ['usage.summary', 'quota', 2]] as const) {
+        const result = await verify(userId, capability, capability === 'usage.summary' ? { start_timestamp: TIME - 3600, end_timestamp: TIME } : {});
+        expect(result!.data).toMatchObject({ [field]: expected });
+        expect(result!.fields[field]?.unit).toBe('USD');
+      }
+      const before = requests.filter(request => request.path === '/api/status').length;
+      await verify(userId, 'model.list');
+      expect(requests.filter(request => request.path === '/api/status')).toHaveLength(before);
+      for (const reply of [{ status: 200, body: { data: { quota_per_unit: '1000' } } }, { status: 200, body: { data: { quota_per_unit: 0 } } }, { status: 503, body: {} }, { status: 0, body: {} }]) {
+        statusReply = reply;
+        const result = await verify(userId, 'account.balance');
+        expect(result!.outcome).toBe('success'); expect(result!.data).toMatchObject({ quota: 7000 });
+        expect(result!.fields['quota']).toMatchObject({ unit: 'quota', reason: '换算比例未知，保留站点原始 quota' });
+        expect(result!.warnings).toContain('quota: 换算比例未知，保留站点原始 quota');
+      }
+      await server.app.inject({ method: 'PATCH', url: `/admin/connections/${userId}`, headers: admin.headers, payload: { config: { ...config, quota_per_unit: 1000 } } });
+      const beforeOverride = requests.filter(request => request.path === '/api/status').length;
+      expect((await verify(userId, 'account.balance'))!.data).toMatchObject({ quota: 7 });
+      expect(requests.filter(request => request.path === '/api/status')).toHaveLength(beforeOverride);
+    } finally { statusReply = undefined; }
   });
-  it('preserves successful, failed and unlinked rows without comparing an unknown site currency', async () => {
-    const result = await reconcile();
-    expect(result.outcome).toBe('partial'); expect(result.rows).toHaveLength(3);
-    expect(result.rows[0]!.comparison.status).toBe('unknown_unit'); expect(result.rows[0]!.target?.outcome).toBe('success');
-    expect(result.rows[1]!.comparison.status).toBe('unavailable'); expect(result.rows[1]!.target?.outcome).toBe('error');
-    expect(result.rows[2]!.comparison.status).toBe('unlinked'); expect(result.rows.every((row) => row.comparison.difference === undefined)).toBe(true);
-    expect(JSON.stringify(result)).not.toContain(SITE_KEY);
-  });
-  it('compares only explicitly confirmed USD against USD and keeps raw quota incomparable', async () => {
-    const c = server.services.connections.get(adminId)!;
-    const response = await server.app.inject({ method: 'PATCH', url: `/admin/connections/${adminId}`, headers: admin.headers, payload: { config: { ...c.config, channel_balance_unit: 'USD' } } });
-    expect(response.statusCode).toBe(200); await verify(adminId, 'channel.list', {});
-    const result = await reconcile(); expect(result.rows[0]!.comparison).toMatchObject({ status: 'comparable', unit: 'USD', difference: 3 });
-    const user = server.services.connections.get(userId)!;
-    await server.app.inject({ method: 'PATCH', url: `/admin/connections/${userId}`, headers: admin.headers, payload: { config: { ...user.config, quota_per_unit: 2000 } } });
-    await verify(userId, 'account.balance', {});
-    const changed = await reconcile(); expect(changed.rows[0]!.comparison.difference).toBe(6.5);
-    const { quota_per_unit: _ratio, ...unknownRatio } = server.services.connections.get(userId)!.config;
-    await server.app.inject({ method: 'PATCH', url: `/admin/connections/${userId}`, headers: admin.headers, payload: { config: unknownRatio } });
-    await verify(userId, 'account.balance', {});
-    const raw = await reconcile();
-    expect(raw.rows[0]!.target?.fields['quota']?.unit).toBe('quota');
-    expect(raw.rows[0]!.comparison.status).toBe('unknown_unit'); expect(raw.rows[0]!.comparison.difference).toBeUndefined();
-  });
-  it('restores persisted explicit links after an actual server restart and deletes links without touching upstream credentials', async () => {
-    await server.app.close(); server = await buildServer({ dbPath: temp.path }); admin = await adminWithStepUp(server.app, admin.totpSecret);
-    const links = await server.app.inject({ method: 'GET', url: `/admin/connections/${adminId}/views/channel-upstreams/links`, headers: admin.headers }); expect(links.json().links).toHaveLength(2);
-    const deleted = await server.app.inject({ method: 'DELETE', url: `/admin/connections/${adminId}/views/channel-upstreams/links/1`, headers: admin.headers }); expect(deleted.statusCode).toBe(200);
-    expect(await server.db.listCredentials(userId)).toHaveLength(1);
-    expect((await reconcile()).rows[0]!.comparison.status).toBe('unlinked');
-  });
+});
 });

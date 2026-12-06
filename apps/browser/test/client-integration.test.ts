@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { buildBrowserServer } from '../src/main.js'
 import { FakeSessionManager, SECRET, until } from './helpers.js'
 
 describe('real server RPC client and browser worker', () => {
   it.each([
-    { name: 'omitted', deadline: undefined, expected: 30_000 },
+    { name: 'omitted', deadline: undefined, expected: 45_000 },
     { name: 'explicit', deadline: 1750, expected: 1750 },
   ])('uses the $name deadline for successful check and probe requests', async ({ deadline, expected }) => {
     process.env['BROWSER_RPC_SECRET'] = SECRET
@@ -82,6 +85,32 @@ describe('real server RPC client and browser worker', () => {
       socket?.close()
       await sessions.closeAll()
       await app.close()
+    }
+  })
+
+  it('deletes a profile directory over signed RPC from createBrowserClient', async () => {
+    process.env['BROWSER_RPC_SECRET'] = SECRET
+    const profilesDir = mkdtempSync(join(tmpdir(), 'owngate-client-del-'))
+    const targetDir = join(profilesDir, 'client-delete-fixture')
+    mkdirSync(targetDir, { recursive: true })
+    writeFileSync(join(targetDir, 'Cookies'), 'cookie-bytes')
+    const sessions = new FakeSessionManager({ profilesDir })
+    const { app } = await buildBrowserServer({ sessionManager: sessions })
+    const moduleUrl = new URL('../../server/src/browser-client.ts', import.meta.url).href
+    const { createBrowserClient } = await import(/* @vite-ignore */ moduleUrl)
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    const address = app.server.address()
+    if (address === null || typeof address === 'string') throw new Error('expected a local TCP address')
+    const client = createBrowserClient({ baseUrl: `http://127.0.0.1:${address.port}`, secret: SECRET })
+    try {
+      await expect(client.openSession('client-delete-fixture')).resolves.toEqual({ session_id: 'client-delete-fixture' })
+      await expect(client.deleteProfile('client-delete-fixture')).resolves.toEqual({ ok: true, removed: true })
+      expect(existsSync(targetDir)).toBe(false)
+      await expect(client.deleteProfile('client-delete-fixture')).resolves.toEqual({ ok: true, removed: false })
+    } finally {
+      await sessions.closeAll()
+      await app.close()
+      rmSync(profilesDir, { recursive: true, force: true })
     }
   })
 })

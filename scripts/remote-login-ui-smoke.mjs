@@ -47,7 +47,7 @@ async function shot(name) {
   await page.screenshot({ path: join(output, `${name}.png`), fullPage: true, animations: 'disabled' });
   report.screenshots.push(`${name}.png`);
 }
-async function fixture({ width = 1280, colorScheme = 'dark' } = {}) {
+async function fixture({ width = 1280, colorScheme = 'dark', requireStepUp = false } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme, locale: 'zh-CN', serviceWorkers: 'block' });
   contexts.push(context);
   const state = { sockets: [], opens: 0, stops: 0, polls: 0, status: 'pending' };
@@ -77,7 +77,11 @@ async function fixture({ width = 1280, colorScheme = 'dark' } = {}) {
   context.on('page', target => {
     target.setDefaultTimeout(7000);
     target.on('pageerror', error => report.browserErrors.push(error.message));
-    target.on('console', message => { if (message.type() === 'error') report.consoleErrors.push(message.text()); });
+    target.on('console', message => {
+      if (message.type() !== 'error') return;
+      if (requireStepUp && message.text().includes('403 (Forbidden)')) return;
+      report.consoleErrors.push(message.text());
+    });
   });
   await context.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url());
@@ -85,9 +89,11 @@ async function fixture({ width = 1280, colorScheme = 'dark' } = {}) {
     if (!/^\/(?:auth|admin|api)\//.test(url.pathname)) return route.continue();
     const method = request.method(), path = url.pathname;
     report.requests.push({ method, path });
-    if (path === '/auth/status' && method === 'GET') return route.fulfill({ json: { hasUser: true, authenticated: true, stepUp: true, totpEnabled: true, passkeyCount: 0 } });
+    if (path === '/auth/status' && method === 'GET') return route.fulfill({ json: { hasUser: true, authenticated: true, mfaRequired: requireStepUp, stepUp: !requireStepUp, totpEnabled: true, passkeyCount: 0 } });
+    if (path === '/auth/account' && method === 'GET') return route.fulfill({ json: { id: 'u1', username: 'admin', createdAt: '2026-11-24T00:00:00.000Z' } });
     if (path === '/admin/screen/ui-remote/open' && method === 'POST') {
       state.opens++;
+      if (requireStepUp) return route.fulfill({ status: 403, json: { error: 'Step-up verification required', code: 'STEP_UP_REQUIRED' } });
       return route.fulfill({ json: { ticket: 'synthetic-ticket', ws_path: `/ws/screen/ui-remote?ticket=synthetic-${state.opens}` } });
     }
     if (path === '/admin/screen/ui-remote/status' && method === 'GET') { state.polls++; return route.fulfill({ json: { status: state.status, reason: 'waiting for login' } }); }
@@ -134,9 +140,15 @@ function send(state, data, extra = {}, index = state.sockets.length - 1) {
   state.sockets[index].send(JSON.stringify({ type: 'frame', data, ts: Date.now(), width: 1280, height: 800, ...extra }));
 }
 async function start(fixture, again = false) {
-  const before = fixture.state.sockets.length;
-  await fixture.page.getByRole('button', { name: again ? '重新打开' : '打开登录窗口', exact: true }).click();
-  await eventually(() => fixture.state.sockets.length === before + 1, 'synthetic stream opens');
+  if (again) {
+    const before = fixture.state.sockets.length;
+    await fixture.page.getByRole('button', { name: '重新打开', exact: true }).click();
+    await eventually(() => fixture.state.sockets.length === before + 1, 'synthetic stream reopens');
+  } else {
+    // Entering /connections/:id/login automatically opens the stream once without an extra click.
+    await eventually(() => fixture.state.sockets.length >= 1, 'synthetic stream auto-opens');
+    assert.equal(fixture.state.opens, 1, 'StrictMode auto-open sends exactly one /open request');
+  }
   await fixture.page.getByRole('button', { name: '结束', exact: true }).waitFor();
 }
 async function sample(name) {
@@ -347,6 +359,19 @@ try {
       await releaseImage();
       assert.equal(await page.locator('.screen-layout').isVisible(), false);
       await shot('successful-login-stream-closed');
+    });
+    await check('Auto-open triggers StepUpDialog when required and settles cleanly on cancel', async () => {
+      const stepUpFixture = await fixture({ requireStepUp: true });
+      page = stepUpFixture.page;
+      const dialog = page.getByRole('dialog');
+      await dialog.waitFor();
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await page.getByText('已取消二次验证，尚未打开登录画面。', { exact: true }).waitFor();
+      assert.equal(await page.getByText('无法打开画面', { exact: true }).count(), 0);
+      await page.getByRole('button', { name: '打开登录窗口', exact: true }).waitFor();
+      assert.equal(stepUpFixture.state.opens, 1);
+      await stepUpFixture.context.close();
+      page = current.page;
     });
   }
   assert.deepEqual(report.browserErrors, []);

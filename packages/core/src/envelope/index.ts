@@ -2,9 +2,11 @@
 // Design doc §5: "统一结果信封：来源、双时间戳、缓存、单位、完整性、字段级状态"
 // Design doc §3.2.1: x-* keywords carried through here.
 
-import type { SupportState } from '../types/index.js';
+import type { SensitivityTag, SupportState } from '../types/index.js';
 import { CODE_CLASSIFICATION } from '../errors/index.js';
 import type { ApiError, EnvelopeStatus } from '../errors/index.js';
+
+export { isResultEnvelope, resultEnvelopeSchema } from './result-schema.js';
 
 /** Field-level status, parallel to output schema. */
 export type FieldStatus =
@@ -20,7 +22,7 @@ export interface FieldMeta {
   reason?: string;            // why this field is not 'ok'
   unit?: string;               // x-unit
   scope?: string;              // x-scope
-  sensitivity?: 'pii' | 'financial' | 'content';
+  sensitivity?: SensitivityTag;
   untrusted?: boolean;         // x-untrusted
   dimension?: string;          // x-dimension
 }
@@ -63,6 +65,8 @@ export interface ResultEnvelope<T = unknown> {
     connection_label: string;
     capability_id: string;
     support: SupportState;
+    /** Verified release captured by the host before execution. */
+    plugin?: { plugin_id: string; release_digest: string };
   };
   /** data timestamp from the site; falls back to queried_at if site omits it */
   data_time: string;
@@ -74,6 +78,19 @@ export interface ResultEnvelope<T = unknown> {
   warnings: string[];
   /** Only attached at the authenticated administrator response boundary. */
   execution?: ExecutionTrace;
+}
+
+/** Scrub a host-owned envelope while keeping field-path keys separate from business values. */
+export function sanitizeResultEnvelope(
+  value: ResultEnvelope,
+  sanitize?: (value: unknown) => unknown,
+): ResultEnvelope {
+  if (!sanitize) return value;
+  const { fields, ...envelope } = value;
+  return {
+    ...sanitize(envelope) as Omit<ResultEnvelope, 'fields'>,
+    fields: Object.fromEntries(Object.entries(fields).map(([path, metadata]) => [path, sanitize(metadata) as FieldMeta])),
+  };
 }
 
 /** Helper: build a success envelope with minimal boilerplate. */

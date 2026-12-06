@@ -1,10 +1,10 @@
-import { conversationAdapters } from './conversation/index.js'
+import { resolveTrustedAdapter } from './trusted-catalog.js'
+import { unsupportedAdapter } from './trusted-adapter.js'
 // Browser capabilities execute against the connection's isolated cookie jar.
 
 import type { BrowserContext } from 'playwright'
 import type { ExecutionStep, FieldMeta } from '@owngate/core'
-import { captureSocial, SOCIAL_PLATFORMS } from './social/capture.js'
-import type { Platform, ItemError } from './social/types.js'
+import type { ItemError } from './social/types.js'
 import { type AuthFailure } from '@owngate/browser-runtime'
 import { workerError, type WorkerError } from './errors.js'
 import type { BrowserDiagnostics } from './diagnostics.js'
@@ -36,13 +36,10 @@ export async function execCapability(
   signal?: AbortSignal,
   connectorId = '',
   diagnostics?: BrowserDiagnostics,
+  trustedBinding?: string,
 ): Promise<ExecResult> {
-  const conversation = conversationAdapters.get(connectorId)
-  if (conversation && capability === 'conversation.send') return conversation(context, params, deadlineMs, signal)
-  if (!SOCIAL_PLATFORMS.includes(connectorId as Platform)) {
-    return { status: 'error', error: workerError('CAPABILITY_UNSUPPORTED', 'this browser connector has no executor', 'choose a supported connector') }
-  }
-  return captureSocial(context, connectorId as Platform, capability, params, deadlineMs, signal, {}, diagnostics)
+  const adapter = resolveTrustedAdapter(trustedBinding, connectorId, capability)
+  return adapter ? adapter.execute(context, capability, params, deadlineMs, signal, diagnostics) : unsupportedAdapter()
 }
 
 const NEXT_STEP: Record<AuthFailure['code'], string> = {

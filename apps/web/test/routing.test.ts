@@ -9,12 +9,14 @@ function memoryRouter(path = '/') {
 }
 
 describe('application URLs', () => {
-  it('every sidebar destination resolves to its own page', () => {
+  it('every sidebar destination resolves to its own page across the 3 IA groups', () => {
     const { router } = memoryRouter()
+    expect(navigationGroups.map(group => group.label)).toEqual(['工作台', '访问与安全', '运行与系统'])
+    expect(navigationGroups[0]?.items.map(item => item.label)).toEqual(['概览', '连接', '订阅', '插件'])
+    expect(navigationGroups[1]?.items.map(item => item.label)).toEqual(['客户端', '操作审批', '审计记录'])
+    expect(navigationGroups[2]?.items.map(item => item.label)).toEqual(['运行任务', '设置'])
     const items = navigationGroups.flatMap(group => group.items)
-    expect(items).toHaveLength(11)
-    expect(navigationGroups.find(group => group.label === '常用')?.items.map(item => item.label)).toEqual(['概览', '任务'])
-    expect(navigationGroups.find(group => group.label === '接入')?.items.map(item => item.label)).toEqual(['连接', '扩展'])
+    expect(items).toHaveLength(9)
     expect(new Set(items.map(item => item.page)).size).toBe(items.length)
     for (const item of items) {
       const path = routeHref({ name: item.page })
@@ -23,6 +25,26 @@ describe('application URLs', () => {
       expect(matches.at(-1)?.routeId).toBe(path)
       expect(matches.some(match => match._notFound)).toBe(false)
     }
+  })
+
+  it('keeps /mcp-tools as a live route targeting ClientsPage MCP tab and highlights clients nav', async () => {
+    expect(routeHref({ name: 'clients', tab: 'mcp-tools' })).toBe('/mcp-tools')
+    expect(isNavigationActive('clients', '/mcp-tools')).toBe(true)
+    expect(isNavigationActive('clients', '/clients')).toBe(true)
+    const { router } = memoryRouter('/mcp-tools')
+    await router.load()
+    expect(router.state.location.pathname).toBe('/mcp-tools')
+    expect(router.state.matches.at(-1)?.routeId).toBe('/mcp-tools')
+    expect(router.state.matches.some(match => match._notFound)).toBe(false)
+  })
+
+  it('encodes subscription creation prefill query parameters cleanly', async () => {
+    const href = routeHref({ name: 'subscriptions', create: true, connectionId: 'conn_1', capabilityId: 'feed.list' })
+    expect(href).toBe('/subscriptions?new=1&connection_id=conn_1&capability_id=feed.list')
+    const { router } = memoryRouter(href)
+    await router.load()
+    expect(router.state.location.pathname).toBe('/subscriptions')
+    expect(router.state.location.search).toMatchObject({ new: 1, connection_id: 'conn_1', capability_id: 'feed.list' })
   })
 
   it.each([
@@ -72,6 +94,33 @@ describe('application URLs', () => {
     expect(refreshed.state.matches.at(-1)?.routeId).toBe('/connections/$id/login')
   })
 
+  it('preserves an explicit task client through navigation, history and reload', async () => {
+    const clientId = '客户端/one?scope=a&b#part'
+    const list = routeHref({ name: 'tasks', clientId })
+    const detail = routeHref({ name: 'tasks', id: 'op_123', clientId })
+    expect(new URL(detail, 'https://owngate.example').searchParams.get('client_id')).toBe(clientId)
+    const { router, history } = memoryRouter(list)
+    await router.load()
+    expect(router.state.location.search).toMatchObject({ client_id: clientId })
+    history.push(router.buildLocation({ to: detail }).href)
+    await router.load()
+    expect(router.state.location.pathname).toBe('/tasks/op_123')
+    expect(router.state.location.search).toMatchObject({ client_id: clientId })
+    history.back()
+    await router.load()
+    expect(router.state.location.pathname).toBe('/tasks')
+    expect(router.state.location.search).toMatchObject({ client_id: clientId })
+    history.forward()
+    await router.load()
+    const refreshed = memoryRouter(history.location.href).router
+    await refreshed.load()
+    expect(refreshed.state.matches.at(-1)?.params).toMatchObject({ id: 'op_123' })
+    expect(refreshed.state.location.search).toMatchObject({ client_id: clientId })
+    history.push(router.buildLocation({ to: routeHref({ name: 'tasks' }) }).href)
+    await router.load()
+    expect(router.state.location.search).toEqual({})
+  })
+
   it('opens settings sections directly and restores them through browser history', async () => {
     const { router, history } = memoryRouter(routeHref({ name: 'settings' }))
     await router.load()
@@ -95,7 +144,7 @@ describe('application URLs', () => {
     expect(router.state.location.pathname).toBe('/settings/security')
   })
 
-  it.each(['/new-api', '/feed', '/security', '/connections/con_123/new-api', '/overview', '/unknown', '/security/extra', '/settings/extra', '/settings/security/extra', '/connections/con_123/login/extra', '/connections/con_123/new-api/extra'])('keeps unknown URL %s as not found', async path => {
+  it.each(['/extensions', '/monitors', '/new-api', '/feed', '/security', '/connections/con_123/new-api', '/overview', '/unknown', '/security/extra', '/settings/extra', '/settings/security/extra', '/connections/con_123/login/extra', '/connections/con_123/new-api/extra'])('keeps unknown URL %s as not found', async path => {
     const { router } = memoryRouter(path)
     await router.load()
     expect(router.state.location.pathname).toBe(path)

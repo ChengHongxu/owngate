@@ -140,4 +140,12 @@ describe('DbClient worker_thread round-trip', () => {
     }
     expect(rows.filter((row) => row.action.startsWith('concurrent.'))).toHaveLength(12);
   });
+
+  it('retains og_schema_migrations and omits removed legacy link tables', async () => {
+    const tables = (await db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'")) as Array<{ name: string }>;
+    const names = new Set(tables.map((t) => t.name));
+    expect(names.has('og_schema_migrations')).toBe(true);
+    expect(names.has('channel_upstream_links')).toBe(false);
+    expect(names.has('comparison_links')).toBe(false);
+  });
 });

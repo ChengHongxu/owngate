@@ -61,7 +61,7 @@ const balanceCapability = {
 
 function envelope(connectionId: string, capabilityId = 'account.balance') {
   return {
-    envelope_version: 2, status: 'ok', outcome: 'success', data: { balance: 12.5 }, error: null,
+    status: 'ok', outcome: 'success', data: { balance: 12.5 }, error: null,
     source: {
       connection_id: connectionId, connection_label: connectionId === aff.id ? aff.label : bilibili.label,
       capability_id: capabilityId, support: { status: 'supported' },
@@ -98,19 +98,18 @@ async function fixture(initialConnections: Connection[] = [aff, bilibili], durab
       if (!connections.some((connection) => connection.id === id)) {
         return send({ error: { code: 'CONNECTION_NOT_FOUND', message: 'Fixture connection unavailable', retryable: false } }, 404)
       }
-      return send({ connection_id: id, capabilities: [balanceCapability, ...(durable ? [{ ...balanceCapability, id: 'custom.generate', kind: 'action', effect: 'external_send', execution: { mode: 'durable', domain: 'conversation' } }] : [])] })
+      return send({ connection_id: id, capabilities: [balanceCapability, ...(durable ? [{ ...balanceCapability, id: 'custom.generate', kind: 'action', effect: 'external_send', execution: { mode: 'durable', domain: 'sync' } }] : [])] })
     }
-    if (request.method === 'POST' && url === '/api/domains') {
-      if (body.action === 'invoke') return send({ id: body.request_key === 'poll-failure' ? 'op-unreachable' : 'op-fixture', resource_id: body.resource_id ?? 'res-fixture', state: 'pending' });
-      if (body.action === 'status' && body.operation_id === 'op-unreachable') return send({ error: { code: 'TEMPORARY_FAILURE', message: 'Fixture status unavailable', retryable: true } }, 503);
-      if (body.action === 'status') return send({ id: 'op-fixture', state: 'success', result: { text: 'fixture reply' } });
-      if (body.action === 'read') return send({ id: body.resource_id, data: { messages: [] } });
+    if (request.method === 'POST' && (url === '/api/invoke' || url === '/api/tasks') && body['capability_id'] === 'custom.generate') {
+      return send({ task_id: body['request_key'] === 'poll-failure' ? 'op-unreachable' : 'op-fixture', resource_id: body['resource_id'] ?? 'res-fixture', status: 'pending' }, 202);
     }
+    if (request.method === 'GET' && url === '/api/tasks/op-unreachable') return send({ error: { code: 'TEMPORARY_FAILURE', message: 'Fixture status unavailable', retryable: true } }, 503);
+    if (request.method === 'GET' && url === '/api/tasks/op-fixture') return send({ id: 'op-fixture', status: 'success', result: envelope(aff.id, 'custom.generate') });
     if (request.method === 'POST' && url === '/api/invoke') {
       return send(envelope(String(body['connection_id']), String(body['capability_id'])))
     }
     if (request.method === 'POST' && (url === '/api/query' || url === '/api/feed')) {
-      return send({ envelope_version: 2, status: 'ok', results: [], ...(url === '/api/feed' ? { items: [] } : {}) })
+      return send({ envelope_version: 2, status: 'ok', results: [], pending: [], ...(url === '/api/feed' ? { items: [] } : {}) })
     }
     if (request.method === 'POST' && url === '/api/proposals') {
       return send({ id: 'proposal-fixture', status: 'pending', ...body })
@@ -152,28 +151,55 @@ async function fixture(initialConnections: Connection[] = [aff, bilibili], durab
 }
 
 describe('uniform capability invocation', () => {
-  it('uses discovered names, stable keys and explicit contexts without category commands', async () => {
+  it.each([null, false, 0, '', [null, { nested: true }]])('sends durable JSON input unchanged from the built CLI: %j', async input => {
+    const f = await fixture([aff], true);
+    const result = await f.run(['run', 'AFF', 'custom.generate', '--request-key', 'json-input', '--input', JSON.stringify(input), '--async']);
+    expect(result.code).toBe(4);
+    expect(JSON.parse(result.stdout)).toMatchObject({ task_id: 'op-fixture', status: 'pending' });
+    expect(f.posts()).toHaveLength(1);
+    expect(f.posts()[0]!.body).toMatchObject({ capability_id: 'custom.generate', input, request_key: 'json-input' });
+    expect(f.posts()[0]!.url).toBe('/api/tasks');
+  });
+
+  it.each(['1e999', '{"nested":[1e999]}'])('rejects non-finite JSON before the built CLI contacts the server: %s', async input => {
+    const f = await fixture([aff], true);
+    for (const command of ['run', 'query']) {
+      const result = await f.run([command, 'AFF', 'custom.generate', '--input', input, '--async']);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('有限值');
+    }
+    expect(f.requests).toHaveLength(0);
+  });
+
+  it('uses discovered names, stable keys and explicit contexts without legacy feed/call/operation commands', async () => {
     const f = await fixture([aff, bilibili], true);
-    const noKey = await f.run(['call', 'AFF', 'custom.generate', '--input', '{"currency":"CNY"}']);
+    const noKey = await f.run(['run', 'AFF', 'custom.generate', '--input', '{"currency":"CNY"}']);
     expect(noKey.code).toBe(2);
     expect(f.posts()).toHaveLength(0);
-    const first = await f.run(['call', 'AFF', 'custom.generate', '--key', 'first', '--input', '{"currency":"CNY"}']);
+    const invalidInput = await f.run(['run', 'AFF', 'custom.generate', '--request-key', 'invalid', '--input', '[']);
+    expect(invalidInput.code).toBe(2);
+    expect(f.posts()).toHaveLength(0);
+    const first = await f.run(['run', 'AFF', 'custom.generate', '--request-key', 'first', '--input', '{"currency":"CNY"}']);
     expect(first.code).toBe(0);
-    expect(JSON.parse(first.stdout)).toMatchObject({ resource_id: 'res-fixture', state: 'success' });
-    expect(f.posts().find(p => p.body.action === 'invoke')?.body).toMatchObject({ connection_id: aff.id, operation: 'custom.generate', request_key: 'first' });
-    const next = await f.run(['call', 'AFF', 'custom.generate', '--resource', 'res-fixture', '--key', 'next', '--async']);
+    expect(JSON.parse(first.stdout)).toMatchObject({ resource_id: 'res-fixture', status: 'success' });
+    expect(f.posts().find(p => p.body['request_key'] === 'first')).toMatchObject({ url: '/api/invoke', body: { connection_id: aff.id, capability_id: 'custom.generate', request_key: 'first' } });
+    const next = await f.run(['run', 'AFF', 'custom.generate', '--resource-id', 'res-fixture', '--request-key', 'next', '--async']);
     expect(next.code).toBe(4);
     expect(f.posts().at(-1)?.body).toMatchObject({ resource_id: 'res-fixture', request_key: 'next' });
-    const lostPoll = await f.run(['call', 'AFF', 'custom.generate', '--key', 'poll-failure']);
+    const lostPoll = await f.run(['run', 'AFF', 'custom.generate', '--request-key', 'poll-failure']);
     expect(lostPoll.code).toBe(4);
-    expect(JSON.parse(lostPoll.stdout)).toMatchObject({ id: 'op-unreachable', resource_id: 'res-fixture' });
-    expect(f.posts().filter(p => p.body.request_key === 'poll-failure')).toHaveLength(1);
-    const query = await f.run(['call', 'AFF', 'account.balance', '--input', '{"currency":"CNY"}']);
+    expect(JSON.parse(lostPoll.stdout)).toMatchObject({ task_id: 'op-unreachable', resource_id: 'res-fixture' });
+    expect(f.posts().filter(p => p.body['request_key'] === 'poll-failure')).toHaveLength(1);
+    const query = await f.run(['run', 'AFF', 'account.balance', '--input', '{"currency":"CNY"}']);
     expect(query.code).toBe(0);
     expect(f.posts().at(-1)?.url).toBe('/api/invoke');
     const help = await f.run(['--help']);
     expect(help.stdout).not.toContain('conversation');
-    expect(help.stdout).toContain('call');
+    expect(help.stdout).toContain('run');
+    for (const removed of ['feed', 'call', 'operation']) {
+      const removedRes = await f.run([removed]);
+      expect(removedRes.code, removed).toBe(2);
+    }
   });
 });
 
@@ -184,8 +210,28 @@ describe('spawned CLI usability with isolated loopback fixtures', () => {
     expect(result.code).toBe(0)
     expect(result.stdout).toContain('owngate')
     expect(result.stdout).toContain('query')
+    expect(result.stdout).toContain('<connection-id>')
+    expect(result.stdout).toContain('<capability-id>')
+    for (const forbidden of ['AFF', 'ZH', 'account.balance', 'feed.list']) expect(result.stdout).not.toContain(forbidden)
     expect(result.stdout + result.stderr).not.toContain('(outputHelp)')
     expect(result.stderr).toBe('')
+    const queryHelp = await f.run(['query', '--help'])
+    expect(queryHelp.code).toBe(0)
+    expect(queryHelp.stdout).toContain('<connection-id>')
+    expect(queryHelp.stdout).toContain('<capability-id>')
+    for (const forbidden of ['AFF', 'account.balance', 'feed.list']) expect(queryHelp.stdout).not.toContain(forbidden)
+    for (const args of [['run', '--help'], ['subscription', 'create', '--help'], ['subscription', 'combine', '--help'], ['task', '--help']]) {
+      const subHelp = await f.run(args)
+      expect(subHelp.code, args.join(' ')).toBe(0)
+      for (const forbidden of ['AFF', 'ZH', 'account.balance', 'feed.list', 'bilibili', 'zhihu', 'chatgpt']) {
+        expect(subHelp.stdout, args.join(' ')).not.toContain(forbidden)
+      }
+    }
+    const emptySources = await f.run(['subscription', 'combine', '--label', 'test', '--sources', '[]'])
+    expect(emptySources.code).toBe(2)
+    expect(emptySources.stderr).toContain('<connection-id>')
+    expect(emptySources.stderr).toContain('<capability-id>')
+    for (const forbidden of ['ZH', 'feed.list', 'recommended']) expect(emptySources.stderr).not.toContain(forbidden)
     expect(f.requests).toEqual([])
   })
 
@@ -287,35 +333,13 @@ describe('spawned CLI usability with isolated loopback fixtures', () => {
     expect(f.posts()).toEqual([])
   })
 
-  it('distinguishes the default feed, explicit connection and deliberate all-connection aggregation', async () => {
-    const f = await fixture()
-    expect((await f.run(['feed'])).code).toBe(2)
-    expect(f.posts()).toEqual([])
-    expect((await f.run(['conn', 'use', 'AFF'])).code).toBe(0)
-    const current = await f.run(['feed', '--since', '6h', '--limit', '3'])
-    expect(current.code).toBe(0)
-    expect(JSON.parse(current.stdout)).toMatchObject({ status: 'ok' })
-    expect(f.posts().at(-1)).toMatchObject({
-      url: '/api/feed', body: { connection_ids: [aff.id], since: '6h', input: { limit: 3 } },
-    })
-    const explicit = await f.run(['feed', '--connection', 'bilibili'])
-    expect(explicit.code).toBe(0)
-    expect(f.posts().at(-1)?.body['connection_ids']).toEqual([bilibili.id])
-    const all = await f.run(['feed', '--all'])
-    expect(all.code).toBe(0)
-    expect(f.posts().at(-1)?.url).toBe('/api/feed')
-    expect(f.posts().at(-1)?.body).not.toHaveProperty('connection_ids')
-    expect(f.posts()).toHaveLength(3)
-  })
-
-  it('rejects conflicting query and feed selection modes without any POST', async () => {
+  it('rejects conflicting query selection modes without any POST', async () => {
     const f = await fixture()
     const cases = [
       ['query', 'AFF', 'account.balance', '--all'],
       ['query', 'AFF', 'account.balance', '--tag', 'team'],
       ['query', 'account.balance', '--all', '--tag', 'team'],
       ['query', 'account.balance', '--all', '--async'],
-      ['feed', '--all', '--connection', 'AFF'],
     ]
     for (const args of cases) {
       const result = await f.run(args)
@@ -334,6 +358,37 @@ describe('spawned CLI usability with isolated loopback fixtures', () => {
     expect(result.stderr).toBe('')
     expect(f.posts()).toEqual([expect.objectContaining({
       url: '/api/proposals', body: { connection_id: aff.id, capability_id: 'message.send', input: { text: 'fixture only' } },
+    })])
+  })
+
+  it.each([null, false, ['fixture']])('passes proposal JSON through the CLI process unchanged: %j', async input => {
+    const f = await fixture()
+    const result = await f.run(['action', 'propose', 'AFF', 'message.send', '--input', JSON.stringify(input)])
+    expect(result.code).toBe(5)
+    expect(result.stderr).toBe('')
+    expect(JSON.parse(result.stdout)).toMatchObject({ id: 'proposal-fixture', input })
+    expect(f.posts()).toEqual([expect.objectContaining({
+      url: '/api/proposals', body: { connection_id: aff.id, capability_id: 'message.send', input },
+    })])
+  })
+
+  it.each([null, false, ['fixture']])('passes ordinary run JSON through the CLI process unchanged: %j', async input => {
+    const f = await fixture()
+    const result = await f.run(['run', 'AFF', 'account.balance', '--input', JSON.stringify(input)])
+    expect(result.code).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(f.posts()).toEqual([expect.objectContaining({
+      url: '/api/invoke', body: { connection_id: aff.id, capability_id: 'account.balance', input },
+    })])
+  })
+
+  it.each([null, false, ['fixture']])('passes ordinary query JSON through the CLI process unchanged: %j', async input => {
+    const f = await fixture()
+    const result = await f.run(['query', 'AFF', 'account.balance', '--input', JSON.stringify(input)])
+    expect(result.code).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(f.posts()).toEqual([expect.objectContaining({
+      url: '/api/invoke', body: { connection_id: aff.id, capability_id: 'account.balance', input },
     })])
   })
 

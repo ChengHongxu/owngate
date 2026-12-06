@@ -25,7 +25,7 @@ export default {
         runtime: 'http',
         cache: { ttl_ms: 5000, coalesce: true },
         input: { type: 'object', additionalProperties: false },
-        output: { type: 'object', additionalProperties: true },
+        output: { type: 'object', additionalProperties: { 'x-sensitivity': 'content' } },
         retry: { max_attempts: 3, delay_ms: 1000 },
         features: [],
       },

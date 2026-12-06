@@ -12,13 +12,15 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let image = 'owngate/browser:smoke';
 let egressImage = 'owngate/egress-proxy:smoke';
 let build = false;
+let requirePluginRuntime = false;
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
   if (arg === '--build') build = true;
+  else if (arg === '--require-plugin-runtime') requirePluginRuntime = true;
   else if (arg === '--egress-image' && process.argv[i + 1]) egressImage = process.argv[++i];
   else if (arg === '--image' && process.argv[i + 1]) image = process.argv[++i];
   else if (arg === '--help') {
-    console.log('Usage: node scripts/browser-smoke.mjs [--build] [--image IMAGE] [--egress-image IMAGE]');
+    console.log('Usage: node scripts/browser-smoke.mjs [--build] [--image IMAGE] [--egress-image IMAGE] [--require-plugin-runtime]');
     process.exit(0);
   } else {
     console.error(`Unknown argument: ${arg}`);
@@ -88,7 +90,12 @@ try {
       import http from 'node:http';
       import { setTimeout as delay } from 'node:timers/promises';
       import { BrowserPool, XvfbManager, EgressController, ProxyCredentialStore } from './packages/browser-runtime/dist/index.js';
+      import assert from 'node:assert/strict';
+      import { compilePluginBundle, createPluginPackage, pluginDigest } from './packages/connector-runtime/dist/index.js';
+      import { browserPluginRuntimeAvailable, executeBrowserPlugin } from './apps/browser/dist/plugin-runtime.js';
       if (getuid() !== 1000) throw new Error('Browser must run as uid 1000');
+      const pluginRuntimeAvailable = await browserPluginRuntimeAvailable();
+      if (${requirePluginRuntime} && !pluginRuntimeAvailable) throw new Error('Browser plugin isolation is unavailable in the final image');
       const credentials = new ProxyCredentialStore();
       const proxyServer = 'http://egress:3128';
       const controller = new EgressController({ baseUrl: proxyServer, secret: readFileSync('/run/secrets/egress_control_secret', 'utf8').trim() }, credentials, async id => { await pool.get(id)?.context.close(); });
@@ -123,6 +130,37 @@ try {
         if (await page.locator('h1').textContent() !== 'owngate-sandbox-smoke') {
           throw new Error('Production headed browser did not render the offline page');
         }
+        const target = 'https://plugin-fixture.invalid/account';
+        const definition = { connector: 'offline', version: '1.0.0', title: 'Offline fixture', access: 'browser', transport: 'browser',
+          capabilities: [{ id: 'heading.read', title: 'Read heading', kind: 'query', effect: 'read', cache: null,
+            request: { method: 'ADAPTER', path: '/account' }, output: { value: { from: '$.value', type: 'string' } } }] };
+        const grant = { origins: ['https://plugin-fixture.invalid'], selectors: ['h1'], target };
+        const manifest = { apiVersion: 'owngate.plugin/v1', id: 'example/offline', name: 'Offline fixture', version: '1.0.0',
+          connectors: [{ id: 'offline', manifest: 'connector.json', runtime: { name: 'browser', entrypoint: 'dist/adapter.mjs', browser: { 'heading.read': grant } } }] };
+        const adapter = 'export default {async run(id,input,context){if(Object.keys(context).join()!=="browser"||Object.keys(process.env).length)throw Error("authority");return {value:(await context.browser.request({operation:"text",selector:input.selector||"h1"})).text}}}';
+        const bundle = compilePluginBundle(createPluginPackage(new Map([['plugin.json', Buffer.from(JSON.stringify(manifest))],
+          ['connector.json', Buffer.from(JSON.stringify(definition))], ['dist/adapter.mjs', Buffer.from(adapter)]])), { allowUnsigned: true });
+        const descriptor = { version: 1, connector_id: bundle.connectors[0].id, capability_id: 'heading.read',
+          release_digest: bundle.digest, entrypoint: 'dist/adapter.mjs', grant,
+          files: Object.fromEntries([...bundle.package.files].map(([path, bytes]) => [path, Buffer.from(bytes).toString('base64')])) };
+        const runtime = { ...descriptor, digest: pluginDigest(descriptor) };
+        let fixtureReads = 0;
+        await entry.context.route('https://plugin-fixture.invalid/**', route => { fixtureReads++; return route.fulfill({ contentType: 'text/html', body: '<h1>Offline plugin text</h1>' }); });
+        try {
+          const before = page.url();
+          const result = await executeBrowserPlugin(entry.context, runtime, runtime.connector_id, runtime.capability_id, {}, 5000, AbortSignal.timeout(5000));
+          if (pluginRuntimeAvailable) {
+            assert.deepEqual(result, { status: 'ok', data: { value: 'Offline plugin text' } });
+            const denied = await executeBrowserPlugin(entry.context, runtime, runtime.connector_id, runtime.capability_id, { selector: 'body' }, 5000, AbortSignal.timeout(5000));
+            assert.equal(denied.status, 'error', 'Undeclared selectors must not return page text');
+          } else {
+            assert.equal(result.status, 'error');
+            assert.equal(result.error.code, 'BROWSER_UNAVAILABLE');
+            assert.equal(fixtureReads, 0, 'Unavailable isolation must not navigate or read the page');
+            assert.equal(page.url(), before);
+          }
+          console.log('BROWSER_PLUGIN_RUNTIME:' + (pluginRuntimeAvailable ? 'available' : 'unavailable (failed closed)'));
+        } finally { await entry.context.unroute('https://plugin-fixture.invalid/**'); }
         const cdp = await entry.context.newCDPSession(page);
         let frameTimeout;
         const frame = new Promise((accept, reject) => {
@@ -177,6 +215,9 @@ try {
   docker(['exec', container, 'node', '-e', "require('node:fs').writeFileSync('/tmp/smoke-release', '')"]);
   const exitCode = docker(['wait', container]).trim();
   if (exitCode !== '0') throw new Error(`Browser check exited with ${exitCode}`);
+  const pluginRuntimeStatus = docker(['logs', container]).split('\n').find(line => line.startsWith('BROWSER_PLUGIN_RUNTIME:'));
+  if (!['BROWSER_PLUGIN_RUNTIME:available', 'BROWSER_PLUGIN_RUNTIME:unavailable (failed closed)'].includes(pluginRuntimeStatus)) throw new Error('Browser plugin runtime verification did not report an outcome');
+  console.log(pluginRuntimeStatus);
   docker(['start', proxyContainer]);
   docker(['run', '--detach', '--name', workerContainer, '--network', network, '--read-only', '--tmpfs', '/tmp', '--shm-size', '1g',
     '--security-opt', 'no-new-privileges:true', '--cap-drop', 'ALL', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_CHROOT',
@@ -199,6 +240,14 @@ try {
     const secret=readFileSync('/run/secrets/browser_rpc_secret','utf8').trim();
     const call=async(path,input)=>{const body=JSON.stringify(input),response=await fetch('http://127.0.0.1:4000'+path,{method:'POST',headers:{'content-type':'application/json',...signRequest(body,secret,{method:'POST',path})},body});assert(response.ok);return response.json();};
     assert.deepEqual(await (await fetch('http://127.0.0.1:4000/v1/health')).json(),{browsers:[]});
+    const runtimeUrl='http://127.0.0.1:4000/v1/runtime';
+    assert.equal((await fetch(runtimeUrl)).status,401,'Runtime readiness must require authentication');
+    const runtimeHeaders=signRequest('',secret,{method:'GET',path:'/v1/runtime'});
+    const runtimeResponse=await fetch(runtimeUrl,{headers:runtimeHeaders});
+    assert.equal(runtimeResponse.status,200);
+    assert.deepEqual(await runtimeResponse.json(),{browser_plugins:${pluginRuntimeStatus === 'BROWSER_PLUGIN_RUNTIME:available'}});
+    assert.equal((await fetch(runtimeUrl,{headers:runtimeHeaders})).status,401,'Runtime readiness signatures must not be replayed');
+    assert.equal((await fetch(runtimeUrl,{headers:signRequest('',secret,{method:'GET',path:'/v1/health'})})).status,401,'Runtime readiness signatures must bind the requested path');
     await call('/v1/session/open',{connection_id:'shutdown-smoke',egress_policy:{strict:false,allowed_domains:[]}});
     const imported=await call('/v1/cookies/import',{connection_id:'shutdown-smoke',cookies:[{name:'owngate-smoke-persist',value:'fixture-cookie',domain:'example.invalid',path:'/',expires:Math.floor(Date.now()/1000)+3600}],success_when:[{type:'cookie',name:'owngate-smoke-persist',domain:'example.invalid'}]});
     assert.equal(imported.logged_in,true,'synthetic cookie must exist in the live Chromium context before shutdown');

@@ -1,28 +1,7 @@
-import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
-import { Agent, fetch as fetchHttp } from 'undici';
+import { fetch as fetchHttp } from 'undici';
+import { httpDispatcher } from '../http-egress.js';
 import type { Connection } from '@owngate/core';
 import { DomainError } from './contract.js';
-/** Connection configuration is administrator-owned. Resource config cannot expand egress. */
-function publicAddress(address: string): boolean {
-  if (isIP(address) === 6)
-    return (
-      !/^(::|fe[89ab]|f[cd]|2001:db8)/i.test(address) &&
-      !address.includes('.') &&
-      !address.toLowerCase().includes('ffff')
-    );
-  const p = address.split('.').map(Number);
-  return (
-    p.length === 4 &&
-    p.every(Number.isFinite) &&
-    ![0, 10, 127].includes(p[0]!) &&
-    !(p[0] === 169 && p[1] === 254) &&
-    !(p[0] === 172 && p[1]! >= 16 && p[1]! <= 31) &&
-    !(p[0] === 192 && p[1] === 168) &&
-    p[0]! < 224 &&
-    !(p[0] === 100 && p[1]! >= 64 && p[1]! <= 127)
-  );
-}
 function retryDelay(value: string | null) {
   const seconds = Number(value ?? '1'),
     ms = Number.isFinite(seconds)
@@ -81,13 +60,6 @@ export class DomainHttpRuntime {
       )
     )
       throw new DomainError('EGRESS_DENIED', 403);
-    const addresses = await lookup(url.hostname, { all: true });
-    if (
-      !addresses.length ||
-      (!connection.config['allow_private'] &&
-        addresses.some((a) => !publicAddress(a.address)))
-    )
-      throw new DomainError('EGRESS_DENIED', 403);
     if (init.method && !['GET', 'HEAD', 'POST'].includes(init.method))
       throw new DomainError('METHOD_DENIED', 403);
     const headers = new Headers(init.headers);
@@ -101,13 +73,12 @@ export class DomainHttpRuntime {
     const credential = this.credential(connectionId, _connector);
     if (typeof credential === 'string' && credential)
       headers.set('authorization', 'Bearer ' + credential);
-    const address = addresses[0]!;
-    const dispatcher = new Agent({
-      connect: {
-        lookup: (_host, _opts, callback) =>
-          callback(null, address.address, address.family),
-      },
-    });
+    const signal = AbortSignal.any([
+      ...(init.signal ? [init.signal] : []),
+      AbortSignal.timeout(120000),
+    ]);
+    const dispatcher = await httpDispatcher(url, connection.config['allow_private'] === true, undefined, signal)
+      .catch(() => { signal.throwIfAborted(); throw new DomainError('EGRESS_DENIED', 403); });
     try {
       const result = await fetchHttp(url, {
         method: init.method ?? 'GET',
@@ -115,10 +86,7 @@ export class DomainHttpRuntime {
         headers: Object.fromEntries(headers),
         redirect: 'manual',
         dispatcher,
-        signal: AbortSignal.any([
-          ...(init.signal ? [init.signal] : []),
-          AbortSignal.timeout(120000),
-        ]),
+        signal,
       });
       if (result.status === 401 || result.status === 403) {
         await result.body?.cancel();

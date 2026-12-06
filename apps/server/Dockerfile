@@ -20,20 +20,25 @@ WORKDIR /repo
 
 # 先复制 workspace 描述文件，最大化层缓存
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json tsconfig.base.json ./
+COPY patches ./patches
 COPY apps/server/package.json apps/server/tsconfig.json ./apps/server/
 COPY apps/browser/package.json apps/browser/tsconfig.json ./apps/browser/
 COPY apps/cli/package.json apps/cli/tsconfig.json ./apps/cli/
 COPY packages/core/package.json packages/core/tsconfig.json ./packages/core/
+COPY packages/network-policy/package.json ./packages/network-policy/
 COPY packages/db/package.json packages/db/tsconfig.json ./packages/db/
 COPY packages/vault/package.json packages/vault/tsconfig.json ./packages/vault/
 COPY packages/schema-meta/package.json packages/schema-meta/tsconfig.json ./packages/schema-meta/
+COPY packages/plugin-sdk/package.json packages/plugin-sdk/tsconfig.json ./packages/plugin-sdk/
 COPY packages/connector-runtime/package.json packages/connector-runtime/tsconfig.json ./packages/connector-runtime/
 COPY packages/browser-runtime/package.json packages/browser-runtime/tsconfig.json ./packages/browser-runtime/
 COPY packages/runtime-http/package.json packages/runtime-http/tsconfig.json ./packages/runtime-http/
+COPY packages/runtime-mcp/package.json packages/runtime-mcp/tsconfig.json ./packages/runtime-mcp/
 COPY apps/web/package.json ./apps/web/
 COPY services/egress-proxy/package.json ./services/egress-proxy/
 
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=owngate-pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --fetch-timeout=120000 --fetch-retries=5 --network-concurrency=8
 
 # ─── builder ────────────────────────────────────────────────────────────────
 FROM dependencies AS builder
@@ -44,12 +49,13 @@ RUN pnpm -r build
 
 # 保留 pnpm 的虚拟存储与各工作区 node_modules 链接，只安装生产依赖。
 # 不能只复制根 node_modules：直接依赖的入口位于各包自己的 node_modules。
-RUN CI=true pnpm install --frozen-lockfile --prod --offline
+RUN --mount=type=cache,id=owngate-pnpm-store,target=/root/.local/share/pnpm/store \
+    CI=true pnpm install --frozen-lockfile --prod --offline
 
 # ─── runner ────────────────────────────────────────────────────────────────
 FROM node:24-slim AS runner
 
-# 运行时仅需要 libsqlite3 共享库（better-sqlite3 .node 已在 builder 编译）
+# SQLite 原生模块已在 builder 编译；代码插件在独立 http-runtime 容器内隔离执行。
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libsqlite3-0 ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
@@ -69,6 +75,7 @@ COPY --from=builder /repo/apps/cli/package.json ./apps/cli/package.json
 COPY --from=builder /repo/packages/core/node_modules ./packages/core/node_modules
 COPY --from=builder /repo/packages/core/dist ./packages/core/dist
 COPY --from=builder /repo/packages/core/package.json ./packages/core/package.json
+COPY --from=builder /repo/packages/network-policy ./packages/network-policy
 COPY --from=builder /repo/packages/db/node_modules ./packages/db/node_modules
 COPY --from=builder /repo/packages/db/dist ./packages/db/dist
 COPY --from=builder /repo/packages/db/package.json ./packages/db/package.json
@@ -78,19 +85,22 @@ COPY --from=builder /repo/packages/vault/package.json ./packages/vault/package.j
 COPY --from=builder /repo/packages/schema-meta/node_modules ./packages/schema-meta/node_modules
 COPY --from=builder /repo/packages/schema-meta/dist ./packages/schema-meta/dist
 COPY --from=builder /repo/packages/schema-meta/package.json ./packages/schema-meta/package.json
+COPY --from=builder /repo/packages/plugin-sdk/dist ./packages/plugin-sdk/dist
+COPY --from=builder /repo/packages/plugin-sdk/package.json ./packages/plugin-sdk/package.json
 COPY --from=builder /repo/packages/connector-runtime/node_modules ./packages/connector-runtime/node_modules
 COPY --from=builder /repo/packages/connector-runtime/dist ./packages/connector-runtime/dist
 COPY --from=builder /repo/packages/connector-runtime/package.json ./packages/connector-runtime/package.json
 COPY --from=builder /repo/packages/runtime-http/node_modules ./packages/runtime-http/node_modules
 COPY --from=builder /repo/packages/runtime-http/dist ./packages/runtime-http/dist
 COPY --from=builder /repo/packages/runtime-http/package.json ./packages/runtime-http/package.json
-# 连接器清单（CONNECTORS_DIR）与后台前端产物（WEB_ROOT），路径与 compose 中一致
-COPY --from=builder /repo/connectors ./connectors
+COPY --from=builder /repo/packages/runtime-mcp/node_modules ./packages/runtime-mcp/node_modules
+COPY --from=builder /repo/packages/runtime-mcp/dist ./packages/runtime-mcp/dist
+COPY --from=builder /repo/packages/runtime-mcp/package.json ./packages/runtime-mcp/package.json
+# 后台前端产物（WEB_ROOT），路径与 compose 中一致
 COPY --from=builder /repo/apps/web/dist ./apps/web/dist
 
 ENV NODE_ENV=production \
     DB_PATH=/data/owngate.db \
-    CONNECTORS_DIR=/app/connectors \
     WEB_ROOT=/app/apps/web/dist
 
 USER 1000:1000

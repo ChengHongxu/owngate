@@ -124,7 +124,7 @@ try {
     await route.fulfill({ status, json: structuredClone(response) });
   });
   await page.goto(`${origin}/clients`);
-  await page.getByRole('heading', { name: '客户端与授权', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '客户端', exact: true }).waitFor();
   await chooseClient('agent-primary');
 
   await check('a revoked Agent stays in collapsed read-only history while the sole active A2 owns the workspace', async () => {

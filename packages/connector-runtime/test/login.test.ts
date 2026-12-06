@@ -74,6 +74,46 @@ login:
     ]);
   });
 
+  it('accepts twenty login conditions and rejects twenty-one at compilation', () => {
+    const source = (count: number) => manifest(`
+login:
+  url: https://example.com/login
+  success_when:
+    any: ${JSON.stringify(Array.from({ length: count }, (_, i) => ({ url_not_contains: `/login/${i}` })))}
+`);
+    expect(loadManifest(source(20)).login?.successWhen).toHaveLength(20);
+    expect(() => loadManifest(source(21))).toThrow(/manifest\.login\.success_when\.any/);
+  });
+
+  it.each([
+    ['cookie name', { cookie: { name: ' \t ', domain: 'example.com' } }, /cookie\.name/],
+    ['cookie domain', { cookie: { name: 'sid', domain: '\n ' } }, /cookie\.domain/],
+    ['URL pattern', { url_not_contains: ' \t\n ' }, /url_not_contains/],
+  ])('rejects a whitespace-only %s before login can start', (_label, condition, path) => {
+    expect(() => loadManifest(manifest(`
+login:
+  url: https://example.com/login
+  success_when:
+    any: ${JSON.stringify([condition])}
+`))).toThrow(path);
+  });
+
+  it('preserves exact matching strings and rejects unknown condition fields', () => {
+    const source = (condition: unknown) => manifest(`
+login:
+  url: https://example.com/login
+  success_when:
+    any: ${JSON.stringify([condition])}
+`);
+    expect(loadManifest(source({ url_not_contains: ' /login ' })).login?.successWhen)
+      .toEqual([{ type: 'url_not_contains', pattern: ' /login ' }]);
+    for (const condition of [
+      { cookie: { name: 'sid', domain: 'example.com', extra: true } },
+      { cookie: { name: 'sid', domain: 'example.com', type: 'cookie' } },
+      { url_not_contains: '/login', extra: true },
+    ]) expect(() => loadManifest(source(condition))).toThrow(/manifest\.login\.success_when\.any\[0\]/);
+  });
+
   it('reads qr_selector from top level, and prefers the one inside login', () => {
     const top = loadManifest(manifest(`qr_selector: '#qr-top'\n${LOGIN_OK}`));
     expect(top.login?.qrSelector).toBe('#qr-top');

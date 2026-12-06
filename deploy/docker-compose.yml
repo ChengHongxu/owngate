@@ -22,6 +22,8 @@ services:
       - internal
       - lan_egress
     read_only: true
+    tmpfs:
+      - /tmp
     user: "1000:1000"
     env_file:
       - path: .env
@@ -40,9 +42,17 @@ services:
       HTTP_RUNTIME_SECRET_FILE: /run/secrets/http_runtime_secret
       HTTP_BROKER_ORIGIN: http://server:3000
       # 容器内路径固定，覆盖 .env 中可能写成本机路径的值
-      CONNECTORS_DIR: /app/connectors
       WEB_ROOT: /app/apps/web/dist
       DB_PATH: /data/owngate.db
+      # 默认关闭；仅当宿主机透明代理（Clash/Mihomo/Sing-box）启用 Fake-IP（198.18.0.0/15）时设为 true
+      EGRESS_ALLOW_FAKE_IP: "${EGRESS_ALLOW_FAKE_IP:-false}"
+      # 可选：管理员配置的插件目录、远程签名目录与发布者信任密钥（可在 .env 中覆盖或按需挂载）
+      # OWNGATE_PLUGIN_CATALOG_DIR: /data/plugin-catalog
+      # OWNGATE_PLUGIN_CATALOGS_FILE: /data/plugin-catalogs.json
+      # OWNGATE_PLUGIN_TRUST_FILE: /data/plugin-trust.json
+    depends_on:
+      http-runtime:
+        condition: service_healthy
     stop_grace_period: 90s
     restart: unless-stopped
 
@@ -61,14 +71,26 @@ services:
     networks:
       - internal
     read_only: true
+    tmpfs:
+      - /tmp
     cap_drop:
       - ALL
     cap_add:
       - SETUID
       - SETGID
+      - KILL
       - DAC_OVERRIDE
     security_opt:
       - 'no-new-privileges:true'
+      # 允许降权后的 uid 65534 子进程通过 bwrap --unshare-all 创建非特权 user/mount/net namespace；
+      # 容器自身无外网出口、只读根文件系统、无数据库/主密钥/业务凭据。
+      - 'seccomp=unconfined'
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 2s
     mem_limit: 512m
     pids_limit: 128
     restart: unless-stopped
@@ -99,11 +121,14 @@ services:
     shm_size: "1gb"
     security_opt:
       - "no-new-privileges:true"
+      # 允许 uid 1000 在 browser 容器内通过 bwrap --unshare-all 运行浏览器插件隔离沙箱（pivot_root）
+      # 且 Chromium 仍保持用户态沙箱；容器自身无直接出网路由（仅经 egress）、只读根文件系统、无数据库/主密钥。
+      - "seccomp=unconfined"
     cap_drop:
       - ALL
     cap_add:
       - SYS_ADMIN                        # user/mount namespace（Chromium 沙箱）
-      - SYS_CHROOT                       # 默认 seccomp 的 chroot 规则要求（实测）
+      - SYS_CHROOT                       # Chromium chroot 规则要求
     mem_limit: 8g
     stop_grace_period: 90s
     restart: unless-stopped
@@ -121,6 +146,7 @@ services:
     environment:
       EGRESS_PROXY_PORT: "3128"
       EGRESS_CONTROL_SECRET_FILE: /run/secrets/egress_control_secret
+      EGRESS_ALLOW_FAKE_IP: "${EGRESS_ALLOW_FAKE_IP:-false}"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
     read_only: true
     user: "1000:1000"

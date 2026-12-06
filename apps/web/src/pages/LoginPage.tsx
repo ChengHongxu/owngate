@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { authApi, ApiError } from '../lib/api'
 import { describeAuthError } from '../lib/http'
@@ -8,6 +8,7 @@ import { Icon } from '../components/Icon'
 
 /** 首次使用：创建唯一的管理员（/auth/bootstrap） */
 export function BootstrapPage({ onDone }: { onDone: () => void }) {
+  const formId = useId()
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -35,13 +36,15 @@ export function BootstrapPage({ onDone }: { onDone: () => void }) {
           <h1>创建管理员</h1>
           <p className="muted small">这是唯一的后台账号。忘记密码只能在宿主机上执行 owngate admin reset-password。</p>
         </div>
-        <label>
+        <label htmlFor={`${formId}-username`}>
           用户名
-          <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" required />
+          <input id={`${formId}-username`} name="username" type="text" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" required />
         </label>
-        <label>
+        <label htmlFor={`${formId}-password`}>
           密码（至少 8 位）
           <input
+            id={`${formId}-password`}
+            name="password"
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
@@ -49,9 +52,11 @@ export function BootstrapPage({ onDone }: { onDone: () => void }) {
             required
           />
         </label>
-        <label>
+        <label htmlFor={`${formId}-confirm`}>
           再输一次
           <input
+            id={`${formId}-confirm`}
+            name="confirm_password"
             type="password"
             value={confirm}
             onChange={(e) => setConfirm(e.target.value)}
@@ -76,6 +81,7 @@ export function BootstrapPage({ onDone }: { onDone: () => void }) {
 
 /** 登录：用户名 + 密码；账号启用了 TOTP 时 server 回 TOTP_REQUIRED，再显示验证码框 */
 export function LoginPage({ onDone, notice }: { onDone: () => void; notice?: string }) {
+  const formId = useId()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [totp, setTotp] = useState('')
@@ -115,13 +121,15 @@ export function LoginPage({ onDone, notice }: { onDone: () => void; notice?: str
           <h1>登录后台</h1>
           {notice && <p className="muted small">{notice}</p>}
         </div>
-        <label>
+        <label htmlFor={`${formId}-username`}>
           用户名
-          <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" required />
+          <input id={`${formId}-username`} name="username" type="text" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" required />
         </label>
-        <label>
+        <label htmlFor={`${formId}-password`}>
           密码
           <input
+            id={`${formId}-password`}
+            name="password"
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
@@ -130,9 +138,11 @@ export function LoginPage({ onDone, notice }: { onDone: () => void; notice?: str
           />
         </label>
         {needTotp && (
-          <label>
+          <label htmlFor={`${formId}-totp`}>
             TOTP 验证码
             <input
+              id={`${formId}-totp`}
+              name="totp"
               value={totp}
               onChange={(e) => setTotp(e.target.value)}
               inputMode="numeric"

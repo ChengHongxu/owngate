@@ -16,13 +16,17 @@
   },
   "dependencies": {
     "@owngate/core": "workspace:*",
+    "@owngate/plugin-sdk": "workspace:*",
     "@owngate/schema-meta": "workspace:*",
-    "yaml": "^2.7.0",
+    "ajv": "8.20.0",
+    "semver": "^7.8.5",
     "undici": "^7.10.0",
+    "yaml": "^2.7.0",
     "zod": "^3.25.76",
-    "ajv": "8.20.0"
+    "zod-to-json-schema": "^3.25.2"
   },
   "devDependencies": {
+    "@types/semver": "^7.8.0",
     "typescript": "^5.8.0",
     "vitest": "^3.2.0"
   }

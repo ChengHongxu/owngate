@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent, PointerEvent, WheelEvent } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api, openScreenSocket } from '../lib/api'
-import { describeAuthError } from '../lib/http'
+import { ApiError, STEP_UP_CANCELLED, describeAuthError } from '../lib/http'
 import { isTerminalPhase, nextScreenPhase, screenPhaseAfterClose, screenPoint, SCREEN_POLL_INTERVAL_MS, type ScreenPhase } from '../lib/screen'
 import { HelpTip } from '../components/HelpTip'
 import { PageDialog } from '../components/PageDialog'
@@ -21,7 +21,8 @@ type Frame =
  */
 export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void }) {
   const qc = useQueryClient()
-  const [phase, setPhase] = useState<ScreenPhase>('idle')
+  const remoteInputId = useId()
+  const [phase, setPhase] = useState<ScreenPhase>('connecting')
   const [message, setMessage] = useState('')
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [pageHealth, setPageHealth] = useState<string>('尚未检查')
@@ -35,6 +36,7 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
   const attemptRef = useRef(0)
   const frameSequenceRef = useRef(0)
   const drawnFrameSequenceRef = useRef(0)
+  const startRef = useRef<() => Promise<void>>(async () => {})
 
   function closeSocket() {
     const ws = wsRef.current
@@ -47,7 +49,17 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
     }
   }
 
-  useEffect(() => () => { attemptRef.current++; closeSocket() }, [])
+  // 进入页面自动打开远程登录画面；通过 0ms 定时器避开 StrictMode 双重挂载重复建流，并确保 StepUpDialog 已完成注册
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void startRef.current()
+    }, 0)
+    return () => {
+      window.clearTimeout(timer)
+      attemptRef.current++
+      closeSocket()
+    }
+  }, [id])
 
   useEffect(() => {
     if (pageHealth !== '检查中…') return
@@ -142,10 +154,16 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
       }
     } catch (e) {
       if (attemptRef.current !== attempt) return
+      if (e instanceof ApiError && e.code === STEP_UP_CANCELLED) {
+        setPhase('idle')
+        setMessage('已取消二次验证，尚未打开登录画面。')
+        return
+      }
       setPhase('error')
       setMessage(describeAuthError(e))
     }
   }
+  startRef.current = start
 
   function drawFrame(frame: Extract<Frame, { type: 'frame' }>, attempt: number, ws: WebSocket) {
     if (!Number.isSafeInteger(frame.width) || !Number.isSafeInteger(frame.height) ||
@@ -225,7 +243,7 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
 
       {phase === 'idle' && (
         <div className="card">
-          <p className="muted small">打开前需要二次验证。</p>
+          <p className="muted small">{message || '尚未打开远程登录画面。'}</p>
           <div className="card-actions">
             <button className="primary" onClick={() => void start()}>打开登录窗口</button>
           </div>
@@ -267,6 +285,11 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
         <div className="card error-card">
           <p className="card-title">无法打开画面</p>
           <p className="muted">{message}</p>
+          {message.includes('ERR_TUNNEL_CONNECTION_FAILED') && (
+            <p className="small muted">
+              提示：出口代理拒绝或无法连通目标平台。若宿主机开启了透明代理的 Fake-IP（198.18.0.0/15）模式，请在部署环境变量中显式启用 <code>EGRESS_ALLOW_FAKE_IP=true</code> 并重启服务，或查看 egress 日志确认拦截原因。
+            </p>
+          )}
         </div>
       )}
 
@@ -289,8 +312,8 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
           <dt>页面状态</dt><dd>{pageStatus ? (pageStatus.closed ? '已关闭' : '页面打开') : '未知'}</dd>
           <dt>窗口数量</dt><dd>{pageStatus?.pages ?? '未知'}</dd>
         </dl>
-        {pageStatus?.origin === 'about:blank' && <p className="small muted">页面尚未导航到网站，或跳转未完成。</p>}
-        {pageStatus && pageStatus.pages > 1 && <p className="small muted">站点打开了其他窗口，当前画面可能没有跟随登录窗口。请结束后重新打开；若重复出现，请反馈此诊断。</p>}
+        {pageStatus?.origin === 'about:blank' && <p className="small muted">页面尚未导航到目标平台，或跳转未完成。</p>}
+        {pageStatus && pageStatus.pages > 1 && <p className="small muted">目标平台打开了其他窗口，当前画面可能没有跟随登录窗口。请结束后重新打开；若重复出现，请反馈此诊断。</p>}
         <p className="small muted">进一步排查时查看浏览器服务日志中的 remote login input failed，按连接 ID 对照错误码。</p>
       </PageDialog>}
       <div className={phase === 'live' ? 'screen-layout' : 'screen-layout hidden'}>
@@ -301,7 +324,7 @@ export function RemoteLoginPage({ id, onBack }: { id: string; onBack: () => void
             onContextMenu={(e) => e.preventDefault()} onPaste={(e) => { e.preventDefault(); sendInput({ type: 'text', text: e.clipboardData.getData('text').slice(0, 4096) }) }} />
           <div className="card-actions">
             <button onClick={() => sendInput({ type: 'reload' })}>刷新登录页</button>
-            <input aria-label="输入到远程页面的文字" placeholder="中文或粘贴文字" value={inputText} maxLength={4096} onChange={(e) => setInputText(e.target.value)} />
+            <input id={remoteInputId} name="remote_text" aria-label="输入到远程页面的文字" placeholder="中文或粘贴文字" value={inputText} maxLength={4096} onChange={(e) => setInputText(e.target.value)} />
             <button disabled={!inputText} onClick={() => { sendInput({ type: 'text', text: inputText }); setInputText('') }}>输入到页面</button>
           </div>
         </div>

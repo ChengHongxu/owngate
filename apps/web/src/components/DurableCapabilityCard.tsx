@@ -1,13 +1,15 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { api, type Capability } from '../lib/api';
 import { domainsApi, type OperationView } from '../lib/domains-api';
-import { inputFields, parseFields } from '../lib/schema-fields';
-import { SchemaFields } from './SchemaFields';
+import { initialCapabilityInput, parseCapabilityInput } from '../lib/capability-input';
+import { CapabilityInput } from './CapabilityInput';
 import { PageDialog } from './PageDialog';
 import { HelpTip } from './HelpTip';
 import { StatusBadge } from './StatusBadge';
+import { Icon } from './Icon';
+import { routeHref } from '../lib/routing';
 import '../pages/connection-gateway.css';
 
 // Execution widgets share the ordinary connection page and capability card layout.
@@ -15,6 +17,7 @@ export function DurableCapabilityCard({ connection, connector, capability, pause
   connection: string; connector: string; capability: Capability; paused: boolean;
   state: { status: string; reason?: string };
 }) {
+  const clientSelectId = useId();
   const [open, setOpen] = useState(false);
   const [client, setClient] = useState('');
   const clients = useQuery({ queryKey: ['clients'], queryFn: api.listClients, enabled: open });
@@ -24,13 +27,30 @@ export function DurableCapabilityCard({ connection, connector, capability, pause
     grants.data?.grants.some(g => g.client_id === c.id && g.connection_id === connection && g.capabilities.includes(capability.id))) ?? [];
   const selected = available.some(c => c.id === client) ? client : available[0]?.id ?? '';
   const canQuery = capability.kind === 'query' && capability.effect === 'read' && capability.execution?.domain === 'query';
-  return <li className="card capability-card">
-    <div className="capability-card-heading"><div className="connection-inline-title capability-card-title"><h3 className="card-title">{capability.title}</h3><HelpTip label={`${capability.title}说明`}>{capability.description}<p className="mono small">{capability.id}</p>{state.reason && <p>{state.reason}</p>}</HelpTip></div><StatusBadge status={state.status} /></div>
-    <div className="capability-card-footer"><p className="small capability-query-summary muted">{paused ? '连接已暂停' : capability.description}</p><button className="capability-open" onClick={() => setOpen(true)}>{canQuery ? '试一下' : '查看详情'}</button></div>
+  const subscribable = Boolean(capability.subscribable);
+  const subscribeHref = routeHref({ name: 'subscriptions', create: true, connectionId: connection, capabilityId: capability.id });
+  return <li className="card capability-card" data-capability-id={capability.id} aria-label={capability.title}>
+    <div className="capability-card-heading">
+      <div className="connection-inline-title capability-card-title">
+        <h3 className="card-title">{capability.title}</h3>
+        <HelpTip label={`${capability.title}说明`}>{capability.description}<p className="mono small">{capability.id}</p>{state.reason && <p>{state.reason}</p>}</HelpTip>
+      </div>
+      <div className="capability-card-badges">
+        {subscribable && <span className="status status-accent capability-subscribable-badge"><Icon name="subscriptions" size={13} />可订阅</span>}
+        <StatusBadge status={state.status} />
+      </div>
+    </div>
+    <div className="capability-card-footer">
+      <p className="small capability-query-summary muted">{paused ? '连接已暂停' : capability.description}</p>
+      <div className="capability-card-actions">
+        {subscribable && <Link className="button capability-subscribe-link" to={subscribeHref}><Icon name="subscriptions" size={14} />创建订阅</Link>}
+        <button type="button" className="capability-open" onClick={() => setOpen(true)}>{canQuery ? '试一下' : '查看详情'}</button>
+      </div>
+    </div>
     {open && <PageDialog title={capability.title} onClose={() => setOpen(false)}>
       <div className="form">
         {canQuery ? <>
-          <label>调用身份<select aria-label="调用身份" value={selected} onChange={e => setClient(e.target.value)}><option value="">选择已授权客户端</option>{available.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select></label>
+          <label htmlFor={clientSelectId}>调用身份<select id={clientSelectId} name="client_id" aria-label="调用身份" value={selected} onChange={e => setClient(e.target.value)}><option value="">选择已授权客户端</option>{available.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select></label>
           {(clients.error || grants.error) && <p className="error-text" role="alert">授权信息读取失败，请关闭后重试。</p>}
           {!selected && !clients.isPending && <Link to="/clients" search={{ connection_id: connection }}>配置客户端与权限</Link>}
           <QueryTrial key={selected} client={paused ? '' : selected} connection={connection} connector={connector} operation={capability.id} schema={capability.input} />
@@ -56,8 +76,7 @@ function QueryTrial({
   operation: string;
   schema: Record<string, unknown>;
 }) {
-  const fields = inputFields(schema);
-  const [values, setValues] = useState<Record<string, string>>({});
+  const [input, setInput] = useState(() => initialCapabilityInput(schema));
   const submit = useMutation({
     mutationFn: () =>
       domainsApi.call<{ id: string }>(client, {
@@ -65,7 +84,7 @@ function QueryTrial({
         connection_id: connection,
         connector_id: connector,
         operation,
-        input: parseFields(fields, values),
+        input: parseCapabilityInput(schema, input),
       }),
   });
   const result = useQuery({
@@ -92,11 +111,7 @@ function QueryTrial({
               submit.mutate();
             }}
           >
-            <SchemaFields
-              fields={fields}
-              values={values}
-              onChange={setValues}
-            />
+            <CapabilityInput schema={schema} value={input} onChange={setInput} disabled={!client || submit.isPending} />
             <button className="primary" disabled={!client || submit.isPending}>
               查询
             </button>

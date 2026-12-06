@@ -34,10 +34,13 @@ export type ErrorCode =
   | 'CONNECTOR_CRASHED'        // 适配器进程崩溃
   | 'CIRCUIT_OPEN'             // 连接已熔断
 
-  // ── 写操作（D9，本期不开放，但框架就位）──────────
+  // ── 写操作与门禁策略 ─────────────────────────────
   | 'APPROVAL_REQUIRED'        // 写操作待批准
   | 'APPROVAL_EXPIRED'         // 批准超时
+  | 'APPROVAL_REJECTED'        // 写操作审批已被拒绝（不可重试）
   | 'APPROVAL_CONTENT_CHANGED' // 内容变更导致批准失效
+  | 'POLICY_DENIED'            // 命中 Tier 3 策略硬拒绝
+  | 'TOOL_DRIFT_DETECTED'      // 上游 MCP 工具定义漂移，能力已自动冻结
   | 'OUTCOME_UNKNOWN'          // 写操作结果不明
 
   // ── 内部 ────────────────────────────────────────
@@ -92,7 +95,10 @@ export const CODE_CLASSIFICATION: Readonly<Record<ErrorCode, Readonly<CodeClassi
   CONNECTOR_CRASHED: { status: 'error', retryable: true },
   APPROVAL_REQUIRED: { status: 'needs_approval', retryable: false },
   APPROVAL_EXPIRED: { status: 'needs_approval', retryable: false },
+  APPROVAL_REJECTED: { status: 'forbidden', retryable: false },
   APPROVAL_CONTENT_CHANGED: { status: 'error', retryable: false },
+  POLICY_DENIED: { status: 'forbidden', retryable: false },
+  TOOL_DRIFT_DETECTED: { status: 'unsupported', retryable: false },
   OUTCOME_UNKNOWN: { status: 'unknown_outcome', retryable: false },
   CIRCUIT_OPEN: { status: 'error', retryable: true },
   INTERNAL_ERROR: { status: 'error', retryable: true },
@@ -215,9 +221,21 @@ export const ERROR_TEXT: Readonly<Record<ErrorCode, Readonly<ErrorText>>> = Obje
     what_happened: '批准已超时失效',
     next_step: '重新提交写操作并在时限内批准',
   },
+  APPROVAL_REJECTED: {
+    what_happened: '管理员已拒绝该写操作提案',
+    next_step: '不要自动重试；如需调整参数请与管理员确认',
+  },
   APPROVAL_CONTENT_CHANGED: {
     what_happened: '写操作内容已变更，原批准失效',
     next_step: '重新提交写操作并再次批准',
+  },
+  POLICY_DENIED: {
+    what_happened: '操作命中高风险硬拒绝策略 (Tier 3)，已直接阻断',
+    next_step: '调整请求范围或参数；硬拒绝操作不会进入审批队列',
+  },
+  TOOL_DRIFT_DETECTED: {
+    what_happened: '检测到上游 MCP 工具定义漂移，该能力已自动冻结',
+    next_step: '在后台审阅上游工具变更差异并完成二次验证重新锁定',
   },
   OUTCOME_UNKNOWN: {
     what_happened: '写操作结果不明',

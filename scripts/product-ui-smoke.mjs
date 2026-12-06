@@ -58,12 +58,14 @@ const pageErrors = [];
 const layoutFailures = [];
 const screenshots = [];
 let mode = 'populated';
+let taskAccessRevoked = false;
+const taskClientId = 'client_scope_fixture';
 
 function mock(method, url, body) {
   const path = url.pathname;
   if (path === '/auth/status') return { hasUser: true, authenticated: true, stepUp: true, totpEnabled: true, passkeyCount: 0 };
   if (mode === 'error' && path.startsWith('/admin/')) return { status: 503, body: { error: { code: 'FIXTURE_UNAVAILABLE', message: '本地示例服务暂时不可用' } } };
-  if (path === '/admin/overview') return { connections: mode === 'empty' ? [] : connections, tasks: mode === 'empty' ? [] : tasks, pending_proposals: mode === 'empty' ? 0 : proposals.filter(p => p.status === 'pending').length, alerts: mode === 'empty' ? [] : [{ at: now, action: 'monitor.checked', target: 'local-fixture' }], actions_enabled: false };
+  if (path === '/admin/overview') return { connections: mode === 'empty' ? [] : connections, tasks: mode === 'empty' ? [] : tasks, pending_proposals: mode === 'empty' ? 0 : proposals.filter(p => p.status === 'pending').length, running_tasks: mode === 'empty' ? 0 : tasks.filter(t => ['pending', 'running'].includes(t.status)).length, actions_enabled: false };
   if (path === '/admin/actions/pause' && method === 'POST') return { paused: true };
   if (path === '/admin/connections') {
     if (method === 'GET') return { connections: mode === 'empty' ? [] : connections };
@@ -77,8 +79,13 @@ function mock(method, url, body) {
     return saved;
   }
   if (path.endsWith('/credentials') && method === 'GET') return { fields: [] };
+  if (path === '/admin/plugins') return { plugins: mode === 'empty' ? [] : [{ id: 'owngate/bilibili', name: '哔哩哔哩', version: '1.0.0', digest: '0'.repeat(64), connector_id: 'bilibili', enabled_capabilities: ['account.profile', 'feed.list'], status: 'active' }] };
+  if (path === '/admin/subscriptions') return { subscriptions: [] };
+  if (path === '/admin/domains/connectors') return { connectors: [] };
   if (path === '/admin/connectors') return { connectors };
   if (path === '/admin/capabilities') return { capabilities };
+  if (path.startsWith('/admin/tasks') && url.searchParams.get('client_id') === taskClientId && taskAccessRevoked)
+    return { status: 403, body: { error: { code: 'FORBIDDEN', message: '客户端权限已撤销' } } };
   if (path === '/admin/tasks') {
     if (method === 'GET') return { tasks: mode === 'empty' ? [] : tasks };
     if (method === 'POST') { const created = { ...task('task_submitted', 'pending'), capability_id: body.capability_id, input: body.input }; tasks.push(created); return { task_id: created.id, status: created.status }; }
@@ -98,6 +105,20 @@ function mock(method, url, body) {
     else if (path.endsWith('/reject')) saved.status = 'rejected';
     else throw new Error(`unexpected proposal mutation ${path}`);
     return saved;
+  }
+  if (path === '/admin/invoke' && method === 'POST') {
+    const conn = connections.find(c => c.id === body.connection_id);
+    return {
+      outcome: 'success',
+      data: { nickname: '测试账号' },
+      fields: {},
+      error: null,
+      source: { connection_id: body.connection_id, connection_label: conn?.label ?? body.connection_id, capability_id: body.capability_id, support: { status: 'supported' } },
+      data_time: now,
+      queried_at: now,
+      cache: null,
+      warnings: [],
+    };
   }
   if (path === '/admin/audit') return { entries: mode === 'empty' || url.searchParams.has('before') ? [] : audit };
   if (path === '/admin/clients') {
@@ -151,7 +172,7 @@ try {
       const body = request.postData() ? request.postDataJSON() : undefined;
       requests.push({ method: request.method(), path: url.pathname, query: url.search, body });
       const response = mock(request.method(), url, body);
-      return route.fulfill({ status: response?.status === 503 ? 503 : 200, json: response?.status === 503 ? response.body : structuredClone(response) });
+      return route.fulfill({ status: typeof response?.status === 'number' ? response.status : 200, json: typeof response?.status === 'number' ? response.body : structuredClone(response) });
     } catch (error) {
       unexpected.push(error instanceof Error ? error.message : String(error));
       return route.fulfill({ status: 500, json: { error: { code: 'FIXTURE_ERROR', message: 'Unexpected local fixture request' } } });
@@ -182,23 +203,23 @@ try {
   await page.goto(origin);
   await page.getByRole('heading', { name: '概览', exact: true }).waitFor();
   const navigation = page.locator('aside.sidebar:visible .nav');
-  assert.deepEqual(await navigation.locator('.nav-group').filter({ hasText: '常用' }).getByRole('link').allTextContents(), ['概览', '任务']);
+  assert.deepEqual(await navigation.locator('.nav-group').filter({ hasText: '工作台' }).getByRole('link').allTextContents(), ['概览', '连接', '订阅', '插件']);
   assert.equal(await navigation.getByRole('link', { name: '信息流', exact: true }).count(), 0, 'platform-specific content does not get a universal navigation entry');
-  await page.getByText('个人哔哩哔哩', { exact: true }).waitFor();
+  await page.getByText('个人哔哩哔哩', { exact: true }).first().waitFor();
   await page.getByText('安全控制', { exact: true }).click();
-  await page.getByRole('button', { name: '停止全部写操作' }).click();
-  await page.getByRole('status').filter({ hasText: '写操作保持停止' }).waitFor();
+  await page.getByRole('button', { name: '停止全部外部操作' }).click();
+  await page.getByRole('status').filter({ hasText: '外部操作已暂停' }).waitFor();
   await seen('/admin/actions/pause', 'POST');
   await screenshot('desktop-overview');
 
-  await navigate('任务', '任务');
+  await navigate('运行任务', '运行任务');
   await page.getByRole('link', { name: '查看结果与过程' }).first().click();
   await page.getByRole('heading', { name: '任务详情', exact: true }).waitFor();
   await page.getByRole('button', { name: '取消本地任务' }).click();
   await page.getByText('已停止本地等待，远端可能仍在执行。', { exact: true }).waitFor();
   await seen('/admin/tasks/task_running/cancel', 'POST');
   await page.getByRole('link', { name: '返回任务', exact: true }).click();
-  await page.getByRole('heading', { name: '任务', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '运行任务', exact: true }).waitFor();
   await page.getByRole('link', { name: '查看结果与过程' }).nth(1).click();
   await page.getByRole('heading', { name: '任务详情', exact: true }).waitFor();
   await page.getByText('部分指标未知；保留实际值。', { exact: true }).waitFor();
@@ -206,7 +227,30 @@ try {
   await page.getByText(/task\.created/).waitFor();
   await screenshot('desktop-task-detail');
 
-  await navigate('提案', '操作提案');
+  await page.goto(`${origin}/tasks?client_id=${taskClientId}`);
+  await page.getByLabel('任务范围').waitFor();
+  assert.equal(await page.getByLabel('任务范围').inputValue(), taskClientId);
+  assert.match(await page.getByLabel('任务范围').locator('option:checked').textContent(), /不可用/);
+  await page.getByRole('link', { name: '查看结果与过程' }).nth(1).click();
+  await page.getByText('部分指标未知；保留实际值。', { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('client_id'), taskClientId);
+  await page.reload();
+  await page.getByText('部分指标未知；保留实际值。', { exact: true }).waitFor();
+  await page.getByRole('link', { name: '返回任务', exact: true }).click();
+  await page.getByLabel('任务范围').waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('client_id'), taskClientId);
+  await page.goBack();
+  await page.getByText('部分指标未知；保留实际值。', { exact: true }).waitFor();
+  taskAccessRevoked = true;
+  await page.getByText('部分指标未知；保留实际值。', { exact: true }).waitFor({ state: 'hidden', timeout: 10000 });
+  assert.equal(await page.locator('.panel').filter({ hasText: '任务归属' }).count(), 0, 'revocation hides cached completed task details');
+  await screenshot('desktop-task-access-revoked');
+  taskAccessRevoked = false;
+  await page.goto(`${origin}/tasks?client_id=${taskClientId}`);
+  await page.getByLabel('任务范围').selectOption('');
+  await eventually(() => !new URL(page.url()).searchParams.has('client_id'), 'clearing task client scope');
+
+  await navigate('操作审批', '操作审批');
   await page.getByRole('button', { name: '预览具体内容' }).first().click();
   await page.getByText(/待审阅的具体内容 approve/).waitFor();
   await page.getByRole('button', { name: '验证身份并批准此内容' }).click();
@@ -220,9 +264,8 @@ try {
   await screenshot('desktop-proposals');
 
   await navigate('审计记录', '审计记录');
-  await page.getByLabel('客户端 ID').fill('client_fixture');
-  await page.getByLabel('连接 ID').fill('con_personal');
-  await eventually(() => lastRequest('/admin/audit')?.query.includes('client_id=client_fixture') && lastRequest('/admin/audit')?.query.includes('connection_id=con_personal'), 'audit filters');
+  await page.locator('select[name="connection_id"]').selectOption('con_personal');
+  await eventually(() => lastRequest('/admin/audit')?.query.includes('connection_id=con_personal'), 'audit filters');
   await page.getByText('查看详情', { exact: true }).click();
   await page.getByText('记录指纹：fixture-audit-hash-2', { exact: true }).waitFor();
   await page.getByRole('button', { name: '更早的记录' }).click();
@@ -267,7 +310,7 @@ try {
   await taskDialog.waitFor({ state: 'hidden' });
   await screenshot('desktop-connection');
 
-  await navigate('客户端', '客户端与授权');
+  await navigate('客户端', '客户端');
   await page.getByRole('button', { name: '添加客户端' }).click();
   await page.getByLabel('客户端名称').fill('UI smoke AI');
   assert.match(await page.getByLabel('客户端名称').getAttribute('placeholder'), /^例如：/);
@@ -347,10 +390,10 @@ try {
   await clientGrant.getByRole('checkbox', { name: /^个人信息/ }).check();
   assert.equal(await clientGrant.getByRole('checkbox', { name: /财务数据/ }).count(), 0, 'Bilibili only exposes field categories used by selected capabilities');
   await clientGrant.getByRole('checkbox', { name: /^信息流/ }).check();
-  await clientGrant.getByRole('checkbox', { name: /^网站内容/ }).uncheck();
+  await clientGrant.getByRole('checkbox', { name: /^内容数据/ }).uncheck();
   await clientGrant.getByRole('checkbox', { name: /^信息流/ }).uncheck();
-  await clientGrant.getByText('操作提案权限（不会开放站点写操作）', { exact: true }).click();
-  await clientGrant.getByLabel(/允许提交「发布内容」/).check();
+  await clientGrant.getByText('人工审核提案', { exact: true }).click();
+  await clientGrant.getByRole('checkbox', { name: '提交「发布内容」提案', exact: true }).check();
   await clientGrant.getByRole('button', { name: '保存授权', exact: true }).click();
   await clientGrant.locator('form').waitFor({ state: 'hidden' });
   await clientGrant.getByRole('status').filter({ hasText: '已保存' }).waitFor();
@@ -367,7 +410,8 @@ try {
   await clientGrant.locator('form').waitFor({ state: 'hidden' });
   await clientGrant.getByRole('status').filter({ hasText: '已保存' }).waitFor();
 
-  await navigate('MCP 工具', 'MCP 常用工具');
+  await page.getByRole('tab', { name: '快捷工具', exact: true }).click();
+  await page.getByRole('heading', { name: '快捷工具', exact: true }).waitFor();
   await page.getByRole('button', { name: '添加工具', exact: true }).click();
   await page.getByRole('combobox', { name: /^客户端/ }).selectOption('client_created_0');
   await page.getByRole('combobox', { name: /^查询连接/ }).selectOption('con_personal');
@@ -382,8 +426,13 @@ try {
 
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
-    for (const [label, heading, name] of [['概览', '概览', 'overview'], ['任务', '任务', 'tasks'], ['提案', '操作提案', 'proposals'], ['审计记录', '审计记录', 'audit'], ['连接', '连接', 'connections'], ['客户端', '客户端与授权', 'clients'], ['MCP 工具', 'MCP 常用工具', 'mcp-tools']]) {
-      await navigate(label, heading);
+    for (const [label, heading, name] of [['概览', '概览', 'overview'], ['运行任务', '运行任务', 'tasks'], ['操作审批', '操作审批', 'proposals'], ['审计记录', '审计记录', 'audit'], ['连接', '连接', 'connections'], ['客户端', '客户端', 'clients'], ['快捷工具', '快捷工具', 'mcp-tools']]) {
+      if (name === 'mcp-tools') {
+        await page.getByRole('tab', { name: '快捷工具', exact: true }).click();
+        await page.getByRole('heading', { name: '快捷工具', exact: true }).waitFor();
+      } else {
+        await navigate(label, heading);
+      }
       if (name === 'tasks') {
         await page.getByRole('link', { name: '查看结果与过程' }).nth(1).click();
         await page.getByRole('heading', { name: '任务详情', exact: true }).waitFor();
@@ -416,8 +465,9 @@ try {
   await page.getByRole('button', { name: '移除工具' }).click();
   await page.getByText('bilibili_profile', { exact: true }).waitFor({ state: 'hidden' });
   await seen('/admin/mcp-tools/mcp_fixture_0', 'DELETE');
-  await navigate('客户端', '客户端与授权');
+  await navigate('客户端', '客户端');
   await page.getByRole('button', { name: '撤销客户端' }).click();
+  await page.getByRole('dialog', { name: '撤销客户端', exact: true }).getByRole('button', { name: '确认撤销', exact: true }).click();
   await seen('/admin/clients/client_created_0/revoke', 'POST');
   await page.locator('section[data-client-id]').waitFor({ state: 'hidden' });
   const clientHistory = page.locator('[data-client-history]');
@@ -431,26 +481,27 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await navigate('概览', '概览');
   await page.reload();
-  await page.getByRole('link', { name: '添加连接', exact: true }).waitFor();
-  await navigate('任务', '任务');
+  await page.getByRole('link', { name: '前往插件市场安装第一个平台插件', exact: true }).waitFor();
+  await navigate('运行任务', '运行任务');
   await page.getByText('还没有任务。在连接详情中使用「作为任务查询」。', { exact: true }).waitFor();
-  await navigate('提案', '操作提案');
-  await page.getByText('还没有操作提案。', { exact: true }).waitFor();
+  await navigate('操作审批', '操作审批');
+  await page.getByText('暂无待审批操作。', { exact: true }).waitFor();
   await navigate('连接', '连接');
   await page.getByText('还没有连接', { exact: true }).waitFor();
-  await navigate('客户端', '客户端与授权');
+  await navigate('客户端', '客户端');
   await page.getByText('还没有客户端', { exact: true }).waitFor();
   await screenshot('mobile-empty-clients');
-  await navigate('MCP 工具', 'MCP 常用工具');
-  await page.getByText(/还没有固定工具。通用 MCP 查询工具已经可用/).waitFor();
+  await page.getByRole('tab', { name: '快捷工具', exact: true }).click();
+  await page.getByRole('heading', { name: '快捷工具', exact: true }).waitFor();
+  await page.getByText(/还没有固定工具。通用 MCP 工具已经可用/).waitFor();
 
   mode = 'error';
   await navigate('概览', '概览');
   await page.reload();
   await page.getByRole('alert').waitFor();
-  await navigate('任务', '任务');
+  await navigate('运行任务', '运行任务');
   await page.getByRole('alert').filter({ hasText: '任务加载失败' }).waitFor();
-  await navigate('提案', '操作提案');
+  await navigate('操作审批', '操作审批');
   await page.getByRole('alert').filter({ hasText: '本地示例服务暂时不可用' }).waitFor();
   await navigate('审计记录', '审计记录');
   await page.getByRole('alert').filter({ hasText: '记录加载失败' }).waitFor();
@@ -459,7 +510,8 @@ try {
   await navigate('客户端');
   await page.getByText('客户端加载失败', { exact: true }).waitFor();
   await screenshot('mobile-error-clients');
-  await navigate('MCP 工具', 'MCP 常用工具');
+  await page.getByRole('tab', { name: '快捷工具', exact: true }).click();
+  await page.getByRole('heading', { name: '快捷工具', exact: true }).waitFor();
   await page.getByRole('alert').filter({ hasText: '本地示例服务暂时不可用' }).waitFor();
 
   assert.equal(requests.filter(request => request.path === '/admin/feed').length, 0, 'ordinary pages must not request the removed aggregate feed');

@@ -8,6 +8,8 @@
 // reach this path.
 
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { LoginCondition } from '@owngate/core';
+import type { LoginConfig } from '@owngate/connector-runtime';
 import { randomBytes } from 'node:crypto';
 
 // ── Types ────────────────────────────────────────────────────────────────
@@ -22,7 +24,7 @@ export interface ScreenDeps {
     startLogin: (req: {
       connection_id: string;
       url: string;
-      success_when: unknown[];
+      success_when: LoginCondition[];
       qr_selector?: string;
       deadline_ms?: number;
     }) => Promise<{ stream_token: string }>;
@@ -33,7 +35,7 @@ export interface ScreenDeps {
   /** Connection map for looking up connectors. */
   connectionMap: Map<string, { id: string; connector_id: string }>;
   /** Connector registry for login settings. */
-  getLogin: (connectorId: string) => { url: string; successWhen: unknown[]; qrSelector?: string } | undefined;
+  getLogin: (connectorId: string) => LoginConfig | undefined;
   /** Append to audit_log */
   audit: (entry: { action: string; target?: string; detail?: unknown; client_id?: string }) => void;
   /** Invalidate observations after a new login signal, without assuming auth. */
@@ -161,7 +163,7 @@ export async function registerScreenRoutes(app: FastifyInstance, deps: ScreenDep
       const started = await deps.browserClient.startLogin({
         connection_id: connectionId,
         url: login.url,
-        success_when: login.successWhen as unknown as unknown[],
+        success_when: login.successWhen,
         ...(login.qrSelector !== undefined ? { qr_selector: login.qrSelector } : {}),
       });
       streamToken = started.stream_token;

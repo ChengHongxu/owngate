@@ -59,6 +59,21 @@ export async function discoverEncryptedRecords(db: VaultDatabase): Promise<Encry
         write: (blob) => ({ sql: 'UPDATE tasks SET result_ciphertext=? WHERE id=?', params: [JSON.stringify(blob), id], expectChanges: 1 }) });
     }
   }
+  if (tables.has('task_events')) {
+    const eventColumns = await db.rawQuery('PRAGMA table_info(task_events)') as Array<{ name: string }>;
+    if (eventColumns.some(column => column.name === 'source_ciphertext')) {
+      for (const row of await db.rawQuery('SELECT id,task_id,detail,source_ciphertext FROM task_events WHERE source_ciphertext IS NOT NULL') as Array<{
+        id: number; task_id: string; detail: string | null; source_ciphertext: string;
+      }>) {
+        const detail = parsed(row.detail) as { attempt?: unknown } | null;
+        const attempt = detail?.attempt;
+        if (!Number.isSafeInteger(attempt) || (attempt as number) < 1) throw new Error('Invalid task attempt attribution');
+        records.push({ table: 'task_events', column: 'source_ciphertext', context: vaultContext.taskAttempt(row.task_id, attempt as number),
+          encoding: 'json', ...blobCell(row.source_ciphertext),
+          write: blob => ({ sql: 'UPDATE task_events SET source_ciphertext=? WHERE id=?', params: [JSON.stringify(blob), row.id], expectChanges: 1 }) });
+      }
+    }
+  }
   const json = async (table: string, key: string, column: string, context: (id: string) => VaultContext) => {
     if (!tables.has(table)) return;
     for (const row of await db.rawQuery(`SELECT ${key},${column} FROM ${table} WHERE ${column} IS NOT NULL`) as Array<Record<string, unknown>>) {
@@ -69,13 +84,15 @@ export async function discoverEncryptedRecords(db: VaultDatabase): Promise<Encry
   };
   await json('action_proposals', 'id', 'input', (id) => vaultContext.action(id, 'input'));
   await json('og_action_meta', 'proposal_id', 'result', (id) => vaultContext.action(id, 'result'));
-  await json('notification_channels', 'id', 'config', vaultContext.notification);
-  await json('monitor_runtime', 'monitor_id', 'config', (id) => vaultContext.monitor(id, 'config'));
-  await json('monitor_runtime', 'monitor_id', 'state', (id) => vaultContext.monitor(id, 'state'));
 
   await json('og_resources', 'id', 'data', id => ['domain', id, 'data']);
   await json('og_operations', 'id', 'input', id => ['domain', id, 'data']);
   await json('og_operations', 'id', 'result', id => ['domain', id, 'data']);
+  if (tables.has('og_attempts')) {
+    const attemptColumns = await db.rawQuery('PRAGMA table_info(og_attempts)') as Array<{ name: string }>;
+    if (attemptColumns.some(column => column.name === 'source'))
+      await json('og_attempts', 'id', 'source', id => ['domain', id, 'data']);
+  }
   if(tables.has('og_business_events')){
     for(const row of await db.rawQuery('SELECT cursor,data FROM og_business_events') as Array<{cursor:number;data:string}>){
       const end=row.data.lastIndexOf('\n'),key=row.data.slice(end+1);
@@ -107,21 +124,11 @@ async function rewrite(db: VaultDatabase, oldVault: Vault, newVault: Vault, rota
   const writes: VaultStatement[] = [{ sql: 'CREATE TABLE IF NOT EXISTS og_vault_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)' }];
   let upgraded = 0;
   for (const [index, record] of records.entries()) {
-    let value: unknown = record.blob
+    const value: unknown = record.blob
       ? record.encoding === 'json' ? oldVault.decryptJSON(record.blob, record.context) : oldVault.decrypt(record.blob, record.context)
       : structuredClone(record.legacyValue);
-    let nestedUpgrade = false;
-    // Older SMTP rows encrypted only their password. Move its plaintext into
-    // the fully encrypted config, so rekey never leaves an old-key inner blob.
-    if (record.table === 'notification_channels' && value && typeof value === 'object' && !Array.isArray(value)) {
-      const config = value as Record<string, unknown>;
-      if (isEncryptedBlob(config['pass'])) {
-        config['pass'] = oldVault.decrypt(config['pass'], vaultContext.notificationPassword(record.context[1]));
-        nestedUpgrade = true;
-      }
-    }
     if (record.table === 'og_vault_meta' && value !== 'owngate.vault.v2') throw new Error('Vault key verification failed; no encryption changes were written');
-    if (rotate || !record.blob || isLegacyBlob(record.blob) || record.forceUpgrade || nestedUpgrade) {
+    if (rotate || !record.blob || isLegacyBlob(record.blob) || record.forceUpgrade) {
       const encrypted = record.encoding === 'text' ? newVault.encrypt(String(value), record.context) : newVault.encryptJSON(value, record.context);
       writes.push(record.write(encrypted));
       upgraded++;

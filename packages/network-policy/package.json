@@ -1,0 +1,8 @@
+{
+  "name": "@owngate/network-policy",
+  "version": "0.1.5",
+  "private": true,
+  "type": "module",
+  "exports": { ".": { "types": "./src/index.d.ts", "default": "./src/index.js" } },
+  "scripts": { "build": "node --check src/index.js", "test": "node --test src/index.test.js" }
+}

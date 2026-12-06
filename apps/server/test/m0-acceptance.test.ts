@@ -2,7 +2,7 @@
 // Verifies that the same capability returns identical envelope fields
 // across all three entry points (REST, MCP, admin-registered capability).
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { buildServer } from '../src/main.js'
 import type { FastifyInstance } from 'fastify'
 import type { ResultEnvelope } from '@owngate/core'
@@ -20,6 +20,7 @@ let clientId: string
 let connId: string
 let upstream: Server
 
+const RUNTIME_CONNECTOR = 'acceptance-runtime'
 const BASE_CAP = {
   id: 'echo.ping',
   kind: 'query',
@@ -52,10 +53,14 @@ beforeAll(async () => {
   })
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
   const port = (upstream.address() as { port: number }).port
+  // Allow only this controlled upstream; production HTTP egress stays fail-closed.
+  vi.stubEnv('HTTP_PRIVATE_ORIGINS', `http://127.0.0.1:${port}`)
   const db = tempDbPath()
   cleanupDb = db.cleanup
   const server = await buildServer({ dbPath: db.path, connectorsDir: fileURLToPath(new URL('../../../packages/connector-runtime/test/fixtures/connectors', import.meta.url)) })
   app = server.app
+  const declaration = structuredClone(server.connectorRegistry.getManifest('test-connector')!.compiled)
+  server.connectorRegistry.register(RUNTIME_CONNECTOR, { ...declaration, id: RUNTIME_CONNECTOR })
   // Admin routes need a session; clients and grants also need step-up (§8.4).
   admin = await adminWithStepUp(app)
 
@@ -64,7 +69,7 @@ beforeAll(async () => {
     method: 'POST',
     url: '/admin/capabilities',
     headers: admin.headers,
-    payload: { connector_id: 'test-connector', capability: BASE_CAP },
+    payload: { connector_id: RUNTIME_CONNECTOR, capability: BASE_CAP },
   })
 
   // Create connection
@@ -73,7 +78,7 @@ beforeAll(async () => {
     url: '/admin/connections',
     headers: admin.headers,
     payload: {
-      connector_id: 'test-connector',
+      connector_id: RUNTIME_CONNECTOR,
       label: 'M0 Test Site',
       config: { base_url: `http://127.0.0.1:${port}` },
     },
@@ -105,9 +110,11 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  await app.close()
-  await new Promise<void>((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve()))
-  cleanupDb()
+  try {
+    await app.close()
+    await new Promise<void>((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve()))
+    cleanupDb()
+  } finally { vi.unstubAllEnvs() }
 })
 
 // ── §15 验收 1: 同一能力在三个入口返回字段完全一致的信封 ──────────────────
@@ -137,7 +144,7 @@ describe('M0 验收 1 — 三入口信封字段一致', () => {
         id: 100,
         method: 'tools/call',
         params: {
-          name: 'query',
+          name: 'invoke_capability',
           arguments: {
             connection_id: connId,
             capability_id: 'echo.ping',
@@ -357,7 +364,7 @@ describe('M0 验收 3 — 错误码一致性', () => {
       url: '/admin/capabilities',
       headers: admin.headers,
       payload: {
-        connector_id: 'test-connector',
+        connector_id: RUNTIME_CONNECTOR,
         capability: {
           ...BASE_CAP,
           id: 'post.create',

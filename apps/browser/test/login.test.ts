@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import type { FastifyInstance } from 'fastify'
 import type { BrowserContext, Page } from 'playwright'
 import { detectAuthFailure, signRequest } from '@owngate/browser-runtime'
+import { loadManifest } from '@owngate/connector-runtime'
 import { validateImportedCookies, MAX_IMPORTED_COOKIES } from '../src/cookies.js'
 import {
   LoginStateTracker,
@@ -9,7 +10,7 @@ import {
   parseLoginCondition,
   parseLoginConditions,
 } from '../src/login-state.js'
-import { execCapability } from '../src/exec.js'
+import { execFixtureCapability as execCapability } from './fixtures/trusted-adapters.js'
 import { buildBrowserServer } from '../src/main.js'
 import { FakeSessionManager, post, until } from './helpers.js'
 
@@ -101,7 +102,7 @@ describe('detectAuthFailure', () => {
 
   it('makes execCapability return an error instead of data', async () => {
     const ctx = fakeContext(fakePage({ url: 'https://passport.bilibili.com/login' }))
-    const result = await execCapability(ctx, 'account.profile', {}, 30_000, undefined, 'bilibili')
+    const result = await execCapability(ctx, 'account.profile', {}, 30_000, undefined, 'bilibili', undefined, 'bilibili.browser.v1')
     expect(result.status).toBe('error')
     expect(result.data).toBeUndefined()
     expect(result.error?.code).toBe('LOGIN_REQUIRED')
@@ -119,7 +120,7 @@ describe('detectAuthFailure', () => {
         return page
       },
     } as unknown as BrowserContext
-    const result = await execCapability(ctx, 'account.profile', {}, 30_000, undefined, 'bilibili')
+    const result = await execCapability(ctx, 'account.profile', {}, 30_000, undefined, 'bilibili', undefined, 'bilibili.browser.v1')
     expect(opened).toBe(1)
     expect(result.error?.code).toBe('LOGIN_REQUIRED')
   })
@@ -184,6 +185,23 @@ describe('parseLoginConditions', () => {
     expect(r.ok && r.conditions).toHaveLength(2)
   })
 
+  it('accepts the complete compiler output at the shared condition limit', () => {
+    const conditions = Array.from({ length: MAX_LOGIN_CONDITIONS }, (_, i) => i % 2
+      ? { cookie: { name: `sid${i}`, domain: '.example.invalid' } }
+      : { url_not_contains: ` /login/${i} ` })
+    const compiled = loadManifest(JSON.stringify({
+      connector: 'login-fixture', version: '1.0.0', title: 'Login fixture', access: 'browser',
+      capabilities: [{ id: 'profile.read', title: 'Read profile', kind: 'query', effect: 'read',
+        request: { method: 'ADAPTER', path: '/profile' } }],
+      login: { url: 'https://example.invalid/login', success_when: { any: conditions } },
+    }))
+    const parsed = parseLoginConditions(compiled.login!.successWhen)
+    expect(parsed).toEqual({ ok: true, conditions: compiled.login!.successWhen })
+    if (!parsed.ok) return
+    expect(parsed.conditions).not.toBe(compiled.login!.successWhen)
+    expect(parsed.conditions[0]).toEqual({ type: 'url_not_contains', pattern: ' /login/0 ' })
+  })
+
   it.each([
     ['a single object', { type: 'cookie', name: 'a', domain: '.x.com' }],
     ['an empty array', []],
@@ -204,6 +222,17 @@ describe('parseLoginCondition', () => {
     expect(parseLoginCondition({ type: 'whoami' }).ok).toBe(false)
     expect(parseLoginCondition({ type: 'cookie', name: '', domain: '.x.com' }).ok).toBe(false)
     expect(parseLoginCondition(null).ok).toBe(false)
+  })
+
+  it.each([
+    { type: 'cookie', name: ' \t ', domain: '.example.invalid' },
+    { type: 'cookie', name: 'sid', domain: '\n ' },
+    { type: 'url_not_contains', pattern: ' \t\n ' },
+    { type: 'cookie', name: 'sid', domain: '.example.invalid', extra: true },
+    { type: 'url_not_contains', pattern: '/login', extra: true },
+  ])('rejects malformed shared condition %j', condition => {
+    expect(parseLoginCondition(condition).ok).toBe(false)
+    expect(parseLoginConditions([condition]).ok).toBe(false)
   })
 })
 
@@ -412,6 +441,11 @@ describe('login HTTP endpoints', () => {
       base,
       { ...base, success_when: { type: 'cookie', name: 'SESSDATA', domain: '.bilibili.com' } },
       { ...base, success_when: [] },
+      { ...base, success_when: Array.from({ length: MAX_LOGIN_CONDITIONS + 1 }, () => ({ type: 'url_not_contains', pattern: '/login' })) },
+      { ...base, success_when: [{ type: 'cookie', name: ' ', domain: '.example.invalid' }] },
+      { ...base, success_when: [{ type: 'cookie', name: 'sid', domain: ' ' }] },
+      { ...base, success_when: [{ type: 'url_not_contains', pattern: '\t\n ' }] },
+      { ...base, success_when: [{ type: 'url_not_contains', pattern: '/login', extra: true }] },
     ]) {
       const resp = await post(app, '/v1/login/start', body)
       expect(resp.statusCode).toBe(400)

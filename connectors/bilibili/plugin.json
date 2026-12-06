@@ -1,0 +1,99 @@
+{
+  "apiVersion": "owngate.plugin/v1",
+  "id": "owngate/bilibili",
+  "name": "哔哩哔哩",
+  "version": "1.0.0",
+  "publisher": "owngate",
+  "summary": "通过受管浏览器只读截获哔哩哔哩个人资料、关注与推荐信息流、观看历史及稍后再看",
+  "engines": {
+    "owngate": ">=0.1.5",
+    "sdk": ">=0.1.5"
+  },
+  "connectors": [
+    {
+      "id": "bilibili",
+      "manifest": "manifest.yaml",
+      "runtime": {
+        "name": "browser",
+        "entrypoint": "dist/adapter.mjs",
+        "browser": {
+          "account.profile": {
+            "origins": [
+              "https://www.bilibili.com",
+              "https://t.bilibili.com",
+              "https://api.bilibili.com"
+            ],
+            "selectors": [],
+            "target": "https://www.bilibili.com/",
+            "intercept": {
+              "url_patterns": [
+                "https://api.bilibili.com/x/web-interface/nav"
+              ],
+              "max_responses": 4,
+              "max_scrolls": 0,
+              "scroll_wait_ms": 1500
+            }
+          },
+          "feed.list": {
+            "origins": [
+              "https://www.bilibili.com",
+              "https://t.bilibili.com",
+              "https://api.bilibili.com"
+            ],
+            "selectors": [],
+            "target": "https://t.bilibili.com/",
+            "navigations": [
+              "https://t.bilibili.com/",
+              "https://www.bilibili.com/"
+            ],
+            "intercept": {
+              "url_patterns": [
+                "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all",
+                "https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd",
+                "https://api.bilibili.com/x/web-interface/index/top/feed/rcmd"
+              ],
+              "max_responses": 12,
+              "max_scrolls": 6,
+              "scroll_wait_ms": 1500
+            }
+          },
+          "history.list": {
+            "origins": [
+              "https://www.bilibili.com",
+              "https://t.bilibili.com",
+              "https://api.bilibili.com"
+            ],
+            "selectors": [],
+            "target": "https://www.bilibili.com/account/history",
+            "intercept": {
+              "url_patterns": [
+                "https://api.bilibili.com/x/web-interface/history/cursor"
+              ],
+              "max_responses": 12,
+              "max_scrolls": 6,
+              "scroll_wait_ms": 1500
+            }
+          },
+          "watchlater.list": {
+            "origins": [
+              "https://www.bilibili.com",
+              "https://t.bilibili.com",
+              "https://api.bilibili.com"
+            ],
+            "selectors": [],
+            "target": "https://www.bilibili.com/watchlater/",
+            "intercept": {
+              "url_patterns": [
+                "https://api.bilibili.com/x/v2/history/toview",
+                "https://api.bilibili.com/x/v2/history/toview/web"
+              ],
+              "max_responses": 12,
+              "max_scrolls": 4,
+              "scroll_wait_ms": 1500
+            }
+          }
+        }
+      }
+    }
+  ]
+}

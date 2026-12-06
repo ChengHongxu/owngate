@@ -281,7 +281,7 @@ describe('screen routes', () => {
       socket.send(JSON.stringify({ type: 'diagnose', event: { ignored: 'untrusted' } }));
       await vi.waitFor(() => expect(upstream.sent).toHaveLength(3));
       expect(JSON.parse(upstream.sent[2]!)).toEqual({ type: 'diagnose' });
-      const healthResult = new Promise<string>(resolve => socket.once('message', data => resolve(data.toString())));
+      const healthResult = new Promise<string>(resolve => socket.once('message', (data: { toString(): string }) => resolve(data.toString())));
       upstream.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify({ type: 'page_health', state: 'unresponsive' }) }));
       expect(JSON.parse(await healthResult)).toEqual({ type: 'page_health', state: 'unresponsive' });
       authorised = false;

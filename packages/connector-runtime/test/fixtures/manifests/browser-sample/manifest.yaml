@@ -1,0 +1,112 @@
+connector: browser-sample
+version: 0.2.0
+title: Browser Sample
+access: browser
+trusted_browser: browser-sample.browser.v1
+config:
+  base_url:
+    type: string
+    format: uri
+    label: Site URL
+    default: https://social.example
+  egress_strict:
+    type: boolean
+    default: false
+    label: Strict Egress
+login:
+  url: https://social.example/login
+  qr_selector: .qr img
+  success_when:
+    any:
+      - cookie:
+          name: SESSION_ID
+          domain: .social.example
+  whoami: account.profile
+  allowed_domains:
+    - social.example
+capabilities:
+  - id: account.profile
+    kind: query
+    effect: read
+    cache: { ttl: 3600 }
+    title: Profile
+    description: Account profile fixture
+    request: { method: GET, path: /api/profile }
+    presentation:
+      type: stats
+      fields:
+        - { path: nickname, label: Nickname }
+        - { path: uid, label: UID }
+    output:
+      uid: { from: $.uid, type: integer, scope: account, sensitivity: pii }
+      nickname: { from: $.nickname, scope: account, sensitivity: pii }
+    data_time: { now: true }
+  - id: feed.list
+    kind: query
+    effect: read
+    cache: { ttl: 300 }
+    title: Feed
+    description: Feed list fixture
+    input:
+      type: object
+      additionalProperties: false
+      properties:
+        limit: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    request: { method: GET, path: /api/feed }
+    subscribable: { format: feed-item/v1 }
+    presentation: { type: feed, items: $.items, max_rows: 5 }
+    output:
+      items:
+        from: $.items
+        type: array
+        schema:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [platform, id, url, kind, author, media, published_at, metrics]
+            properties:
+              platform: { type: string, x-sensitivity: content }
+              id: { type: string, x-sensitivity: content }
+              url: { type: string, format: uri, x-sensitivity: content, x-untrusted: true }
+              kind: { type: string, enum: [video, note, answer, article, post], x-sensitivity: content }
+              author:
+                type: object
+                additionalProperties: false
+                required: [id, name]
+                properties:
+                  id: { type: [string, 'null'], x-sensitivity: pii }
+                  name: { type: [string, 'null'], x-sensitivity: pii, x-untrusted: true }
+              title: { type: string, x-sensitivity: content, x-untrusted: true }
+              text: { type: string, x-sensitivity: content, x-untrusted: true }
+              media:
+                type: array
+                x-sensitivity: content
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [type, url]
+                  properties:
+                    type: { type: string, enum: [image, video] }
+                    url: { type: string, format: uri, x-untrusted: true }
+              published_at: { type: [string, 'null'], format: date-time, x-sensitivity: content }
+              metrics:
+                type: object
+                additionalProperties: false
+                properties:
+                  likes: { type: number, minimum: 0, x-unit: count, x-sensitivity: content }
+        scope: account
+        sensitivity: content
+      next_cursor: { from: $.next_cursor, type: string, scope: account, sensitivity: content }
+      has_more: { from: $.has_more, type: boolean, scope: account, sensitivity: content }
+    data_time: { now: true }
+  - id: post.create
+    kind: action
+    effect: write
+    cache: null
+    title: Create Post
+    description: Disabled browser action fixture
+    request: { method: POST, path: /api/post }
+    output:
+      id: { from: $.id, sensitivity: content }
+    data_time: { now: true }

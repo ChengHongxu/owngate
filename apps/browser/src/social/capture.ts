@@ -1,75 +1,22 @@
-import type { BrowserContext, Page, Response } from 'playwright'
+import type { BrowserContext, Response } from 'playwright'
 import { detectAuthFailure } from '@owngate/browser-runtime'
 import type { FieldMeta } from '@owngate/core'
 import { authFailureResult, type ExecResult } from '../exec.js'
 import { classifyError, workerError } from '../errors.js'
-import { normalizeFeed, normalizeProfile } from './normalize.js'
-import { at, object, type ItemError, type Platform, type SocialFeedItem } from './types.js'
+import type { SocialSite } from './site.js'
+import { type ItemError, type SocialFeedItem } from './types.js'
 import type { BrowserDiagnostics } from '../diagnostics.js'
 
-export const SOCIAL_PLATFORMS = ['bilibili', 'xiaohongshu', 'zhihu', 'x'] as const
-const SITE: Record<Platform, string> = { bilibili: 'https://www.bilibili.com/', xiaohongshu: 'https://www.xiaohongshu.com/explore', zhihu: 'https://www.zhihu.com/', x: 'https://x.com/home' }
 const MAX_BODY_BYTES = 5 * 1024 * 1024
 const MAX_RESPONSES = 12
 export interface CaptureOptions { scrollWaitMs?: number; maxScrolls?: number }
 
-function responseExpectation(platform: Platform, capability: string, source: unknown): string {
-  if (platform === 'bilibili') {
-    const path = capability === 'account.profile' ? '/x/web-interface/nav'
-      : capability === 'history.list' ? '/x/web-interface/history/cursor'
-      : capability === 'watchlater.list' ? '/x/v2/history/toview/web'
-      : source === 'following' ? '/x/polymer/web-dynamic/v1/feed/all' : '/x/web-interface/wbi/index/top/feed/rcmd'
-    return `未匹配预期接口 ${path} 的响应`
-  }
-  return '页面已访问，但没有捕获到此能力可识别的站点响应'
-}
-
-function endpoint(platform: Platform, capability: string, source: string, response: Response, ownHandle?: string): boolean {
-  let url: URL
-  try { url = new URL(response.url()) } catch { return false }
-  if (platform === 'bilibili') {
-    if (url.hostname !== 'api.bilibili.com') return false
-    const expected = capability === 'account.profile' ? '/x/web-interface/nav' : capability === 'history.list' ? '/x/web-interface/history/cursor' : capability === 'watchlater.list' ? '/x/v2/history/toview' : source === 'following' ? '/x/polymer/web-dynamic/v1/feed/all' : '/x/web-interface/wbi/index/top/feed/rcmd'
-    return url.pathname === expected || capability === 'watchlater.list' && url.pathname === expected + '/web'
-      || capability === 'feed.list' && source === 'recommended' && url.pathname === '/x/web-interface/index/top/feed/rcmd'
-  }
-  if (platform === 'xiaohongshu') {
-    if (url.hostname !== 'edith.xiaohongshu.com' && url.hostname !== 'www.xiaohongshu.com') return false
-    if (capability === 'account.profile') return ['/api/sns/web/v1/user/selfinfo', '/api/sns/web/v2/user/me'].includes(url.pathname)
-    if (url.pathname !== '/api/sns/web/v1/homefeed') return false
-    if (source === 'following') {
-      try { return /follow/.test(String(object(response.request().postDataJSON())['category'] ?? '')) } catch { return false }
-    }
-    return true
-  }
-  if (platform === 'zhihu') {
-    if (url.hostname !== 'www.zhihu.com') return false
-    if (capability === 'account.profile') return url.pathname === '/api/v4/me'
-    return source === 'following' ? ['/api/v3/feed/following', '/api/v3/moments', '/api/v4/moments'].includes(url.pathname) : url.pathname === '/api/v3/feed/topstory/recommend'
-  }
-  if (url.hostname !== 'x.com' && url.hostname !== 'api.x.com' && url.hostname !== 'twitter.com' && url.hostname !== 'api.twitter.com') return false
-  if (capability !== 'account.profile') return url.pathname.endsWith('/' + (source === 'following' ? 'HomeLatestTimeline' : 'HomeTimeline'))
-  if (url.pathname.endsWith('/Viewer')) return true
-  if (!ownHandle || !url.pathname.endsWith('/UserByScreenName')) return false
-  try { return String(object(JSON.parse(url.searchParams.get('variables') ?? '{}'))['screen_name']).toLowerCase() === ownHandle.toLowerCase() } catch { return false }
-}
-
-function siteFailure(platform: Platform, body: unknown, status: number): ExecResult | null {
-  const code = at(body, 'code'), errors = at(body, 'errors')
-  if (status === 429) return { status: 'error', error: { ...workerError('RATE_LIMITED', '站点已限制请求频率', '停止请求，等待后人工检查'), retryable: false }, meta: { connection_status: 'paused' } }
-  if ([412, 418, 461, 471].includes(status) || [-412, -352, 300012, 300013].includes(code as number) || Array.isArray(errors) && errors.some(entry => [226, 326].includes(Number(at(entry, 'code'))))) return authFailureResult({ code: 'RISK_CONTROL_DETECTED', what_happened: '站点响应要求安全验证或账号受限' })
-  if ([401, 403].includes(status) || code === -101 || platform === 'bilibili' && at(body, 'data', 'isLogin') === false || platform === 'xiaohongshu' && [-100, -101].includes(code as number) || Array.isArray(errors) && errors.some(entry => [32, 89, 215].includes(Number(at(entry, 'code'))))) return authFailureResult({ code: 'LOGIN_REQUIRED', what_happened: '站点未接受当前登录态' })
-  if (status < 200 || status >= 300) return { status: 'error', error: workerError('UPSTREAM_ERROR', `站点响应 HTTP ${status}`, '稍后人工检查站点状态') }
-  if (platform === 'bilibili' && code !== 0 || platform === 'xiaohongshu' && at(body, 'success') === false || Array.isArray(errors) && errors.length > 0) return { status: 'error', error: workerError('UPSTREAM_ERROR', '站点响应未确认请求成功', '检查站点页面；若持续发生请更新适配器') }
-  return null
-}
-
-export async function captureSocial(context: BrowserContext, platform: Platform, capability: string, params: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal, options: CaptureOptions = {}, diagnostics?: BrowserDiagnostics): Promise<ExecResult> {
-  const supported = capability === 'account.profile' || capability === 'feed.list' || platform === 'bilibili' && ['history.list', 'watchlater.list'].includes(capability)
+export async function captureSocial(context: BrowserContext, site: SocialSite, capability: string, params: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal, options: CaptureOptions = {}, diagnostics?: BrowserDiagnostics): Promise<ExecResult> {
+  const supported = site.capabilities.includes(capability)
   if (!supported) return { status: 'error', error: workerError('CAPABILITY_UNSUPPORTED', '该平台尚未实现此浏览器能力', '选择已实现的只读能力') }
   const extra = Object.keys(params).filter(key => !['limit', 'source'].includes(key))
   const limit = params['limit'] ?? 20
-  const source = params['source'] ?? (platform === 'bilibili' ? 'following' : 'recommended')
+  const source = params['source'] ?? site.defaultSource
   if (extra.length || typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 100 || !['following', 'recommended'].includes(String(source))) return { status: 'error', error: workerError('INVALID_PARAMS', '只接受limit（1–100整数）和source（following/recommended）', '检查能力输入') }
   signal?.throwIfAborted()
   const authChecked = diagnostics?.start('browser.auth', '检查当前页面状态')
@@ -81,8 +28,7 @@ export async function captureSocial(context: BrowserContext, platform: Platform,
       return authFailureResult(failure)
     }
     if (failure?.code === 'LOGIN_REQUIRED') {
-      const cookieNames: Record<Platform, string[]> = { bilibili: ['SESSDATA'], xiaohongshu: ['web_session'], zhihu: ['z_c0'], x: ['auth_token'] }
-      if (!(await context.cookies(SITE[platform])).some(cookie => cookieNames[platform].includes(cookie.name))) {
+      if (!(await context.cookies(site.origin)).some(cookie => site.cookies.includes(cookie.name))) {
         authChecked?.('error', '当前页面要求登录，且缺少此站点的登录标记', failure.code)
         return authFailureResult(failure)
       }
@@ -98,7 +44,7 @@ export async function captureSocial(context: BrowserContext, platform: Platform,
   authChecked?.('success', '未发现需要人工处理的页面拦截提示')
   const deadline = Date.now() + deadlineMs
   let ownHandle: string | undefined
-  let profile: ReturnType<typeof normalizeProfile> | undefined
+  let profile: ReturnType<SocialSite['normalizeProfile']> | undefined
   let failure: ExecResult | undefined
   let navigationFailed = false
   let captures = 0, readFailures = 0, parsed = 0, rawOffset = 0, pending = 0
@@ -111,7 +57,7 @@ export async function captureSocial(context: BrowserContext, platform: Platform,
   const statuses = new Set<number>()
   const remaining = () => Math.max(1, deadline - Date.now())
   const receive = (response: Response) => {
-    if (captures >= MAX_RESPONSES || !endpoint(platform, capability, String(source), response, ownHandle)) return
+    if (captures >= MAX_RESPONSES || !site.endpoint(capability, String(source), response, ownHandle)) return
     captures++; pending++
     statuses.add(response.status())
     void (async () => {
@@ -124,10 +70,10 @@ export async function captureSocial(context: BrowserContext, platform: Platform,
         bodyReady = true
         parseDone ??= diagnostics?.start('browser.parse', '解析站点响应')
         const body: unknown = JSON.parse(bytes.toString('utf8'))
-        const error = siteFailure(platform, body, response.status())
+        const error = site.failure(body, response.status())
         if (error) { failure = error; return }
-        if (capability === 'account.profile') { profile = normalizeProfile(platform, body); parsed++; return }
-        const batch = normalizeFeed(platform, body, capability as 'feed.list' | 'history.list' | 'watchlater.list')
+        if (capability === 'account.profile') { profile = site.normalizeProfile(body); parsed++; return }
+        const batch = site.normalizeFeed(body, capability)
         parsed++
         for (const entry of batch.items) {
           if (items.length >= limit || seen.has(entry.data.id)) continue
@@ -166,16 +112,12 @@ export async function captureSocial(context: BrowserContext, platform: Platform,
   const abort = () => { void page.close().catch(() => undefined) }
   signal?.addEventListener('abort', abort, { once: true })
   try {
-    let destination = SITE[platform]
-    if (platform === 'bilibili' && capability === 'feed.list' && source === 'following') destination = 'https://t.bilibili.com/'
-    if (platform === 'bilibili' && capability === 'history.list') destination = 'https://www.bilibili.com/account/history'
-    if (platform === 'bilibili' && capability === 'watchlater.list') destination = 'https://www.bilibili.com/watchlater/'
-    if (platform === 'zhihu' && source === 'following' && capability === 'feed.list') destination = 'https://www.zhihu.com/follow'
+    const destination = site.destination(capability, String(source))
     try {
       const document = await page.goto(destination, { waitUntil: 'domcontentloaded', timeout: remaining() })
       if (document && document.status() >= 400) {
         navigationFailed = true
-        failure = siteFailure(platform, {}, document.status())!
+        failure = site.failure( {}, document.status())!
         navigationDone?.('error', `站点页面返回 HTTP ${document.status()}`, failure.error?.code)
         return failure
       }
@@ -186,19 +128,7 @@ export async function captureSocial(context: BrowserContext, platform: Platform,
       warnings.push('页面未能完整加载，仅返回已截获内容')
     }
     await checkPage()
-    if (!failure && platform === 'x' && capability === 'account.profile' && !profile) {
-      const link = page.locator('[data-testid="AppTabBar_Profile_Link"]')
-      const href = await link.getAttribute('href', { timeout: Math.min(3000, remaining()) })
-      const match = /^\/([A-Za-z0-9_]{1,15})$/.exec(href ?? '')
-      if (!match) throw new Error('无法确认当前账号的个人主页入口')
-      ownHandle = match[1]
-      await page.goto('https://x.com/' + ownHandle, { waitUntil: 'domcontentloaded', timeout: remaining() })
-    }
-    if (!failure && capability === 'feed.list' && platform === 'x') {
-      const name = source === 'following' ? /^(Following|正在关注|关注)$/ : /^(For you|For You|为你推荐|推荐)$/
-      await page.getByRole('tab', { name }).first().click({ timeout: Math.min(3000, remaining()) })
-    }
-    if (!failure && capability === 'feed.list' && platform === 'xiaohongshu' && source === 'following') await page.getByText('关注', { exact: true }).first().click({ timeout: Math.min(3000, remaining()) })
+    if (!failure) await site.prepare?.(page, capability, String(source), remaining, () => Boolean(profile), handle => { ownHandle = handle })
     const maxScrolls = capability === 'account.profile' ? 0 : options.maxScrolls ?? 6
     const scrollWait = options.scrollWaitMs ?? 1500
     await wait(Math.min(3000, remaining()))
@@ -234,7 +164,7 @@ export async function captureSocial(context: BrowserContext, platform: Platform,
     navigationDone?.('error', '页面访问或操作未能完成', code ?? 'PARSE_FAILED')
     captureDone?.(captures > 0 ? readFailures === captures ? 'error' : readFailures ? 'partial' : 'success' : navigationFailed ? 'skipped' : 'error', captures > 0
       ? `已匹配 ${captures} 个响应，HTTP ${[...statuses].sort().join('、')}${readFailures ? `；${readFailures} 个响应体无法读取` : ''}`
-      : navigationFailed ? '页面未能加载，停止等待接口响应' : responseExpectation(platform, capability, source), readFailures ? 'PARSE_FAILED' : captures > 0 || navigationFailed ? undefined : code ?? 'PARSE_FAILED')
+      : navigationFailed ? '页面未能加载，停止等待接口响应' : site.expectation(capability, String(source)), readFailures ? 'PARSE_FAILED' : captures > 0 || navigationFailed ? undefined : code ?? 'PARSE_FAILED')
     const unknown = Object.values(fields).filter(field => field.status !== 'ok').length
     parseDone?.(failure ? 'error' : itemErrors.length || warnings.length || unknown ? 'partial' : 'success', failure
       ? '站点响应未通过状态或结构检查'

@@ -15,29 +15,9 @@ auth:
   fields:
     access_token: { secret: true, label: 系统访问令牌, help: 使用站点个人设置中的管理访问令牌（PAT）；模型调用 API Key 不能替代管理令牌，管理员视角还需相应只读权限 }
 
-discovery:
-  quota_ratio: { path: /api/status, from: $.data.quota_per_unit }
-
 verification:
   capabilities: [account.balance]
   auth: account.balance
-
-views:
-  - id: channel-upstreams
-    type: comparison
-    title: 渠道与上游对账
-    description: 明确选择独立授权的上游，仅在单位一致时比较缓存值与当前值；采样时间不同，差额仅供核对。
-    source:
-      capability: channel.list
-      items: channels
-      id: id
-      label: name
-      value: balance
-      updated_at: balance_updated_time
-      updated_at_format: unix_seconds
-      unit: { config: channel_balance_unit, allowed: [USD] }
-    detail: { capability: channel.balance, input: channel_id, id: id }
-    target: { capability: account.balance, value: quota }
 
 http:
   base: "{{config.base_url}}"
@@ -49,15 +29,15 @@ http:
 
 capabilities:
   - id: account.balance
-    roles: [user, admin]
     kind: query
     effect: read
     cache: { ttl: 300 }
     title: 账户余额
     description: 查询当前用户的配额余额与用量统计
     request:
-      method: GET
+      method: ADAPTER
       path: /api/user/self
+      readonly_paths: [/api/status]
     success_when: "$.success == true"
     auth_failed_when: "status == 401"
     presentation:
@@ -70,7 +50,7 @@ capabilities:
       quota:
         from: $.data.quota
         type: number
-        transform: quota_to_usd
+        schema: { type: [number, 'null'], x-units: [USD, quota] }
         unit: USD
         scope: account
         sensitivity: financial
@@ -87,13 +67,12 @@ capabilities:
     data_time: { now: true }
 
   - id: account.usage
-    roles: [user, admin]
     kind: query
     effect: read
     cache: { ttl: 120 }
     title: 账户已用额度
     description: 查询当前账户累计用量和请求数；换算比例未知时保留原始 quota
-    request: { method: GET, path: /api/user/self }
+    request: { method: ADAPTER, path: /api/user/self, readonly_paths: [/api/status] }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation:
@@ -102,17 +81,16 @@ capabilities:
         - { path: used_quota, label: 已用额度, format: number, prominent: true }
         - { path: request_count, label: 请求数, format: number }
     output:
-      used_quota: { from: $.data.used_quota, type: number, transform: quota_to_usd, unit: USD, scope: account, sensitivity: financial }
+      used_quota: { from: $.data.used_quota, type: number, schema: { type: [number, 'null'], x-units: [USD, quota] }, unit: USD, scope: account, sensitivity: financial }
       request_count: { from: $.data.request_count, type: integer, unit: requests, scope: account }
 
   - id: model.list
-    roles: [user, admin]
     kind: query
     effect: read
     cache: { ttl: 300 }
     title: 可用模型
     description: 查询当前用户分组可用的模型名称
-    request: { method: GET, path: /api/user/models }
+    request: { method: ADAPTER, path: /api/user/models }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation: { type: list, items: $.models, max_rows: 5 }
@@ -122,13 +100,12 @@ capabilities:
         schema: { type: [array, 'null'], items: { type: string } }
 
   - id: model.prices
-    roles: [user, admin]
     kind: query
     effect: read
     cache: { ttl: 300 }
     title: 模型价格与倍率
     description: 保留站点声明的 quota_type、model_price 与倍率；不将按次价格、token 倍率或分组倍率混为同一单位
-    request: { method: GET, path: /api/pricing }
+    request: { method: ADAPTER, path: /api/pricing }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation:
@@ -162,7 +139,6 @@ capabilities:
               enable_groups: { type: array, items: { type: string } }
 
   - id: usage.logs
-    roles: [user, admin]
     kind: query
     effect: read
     cache: null
@@ -178,7 +154,7 @@ capabilities:
         start_timestamp: { type: integer, minimum: 0, title: 开始时间（Unix 秒） }
         end_timestamp: { type: integer, minimum: 1, title: 结束时间（Unix 秒） }
         model_name: { type: string, maxLength: 150, default: '', title: 模型筛选（留空不限） }
-    request: { method: GET, path: '/api/log/self?type=2&p={{input.page}}&page_size={{input.page_size}}&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}' }
+    request: { method: ADAPTER, path: '/api/log/self?type=2&p={{input.page}}&page_size={{input.page_size}}&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}' }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation: &usage_table
@@ -216,14 +192,13 @@ capabilities:
               username: { type: string, x-sensitivity: pii }
 
   - id: usage.summary
-    roles: [user, admin]
     kind: query
     effect: read
     cache: null
     title: 个人时段用量
     description: 按时间与模型统计个人消耗，金额只在确认换算比例后换算
     input: *usage_input
-    request: { method: GET, path: '/api/log/self/stat?type=2&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}' }
+    request: { method: ADAPTER, path: '/api/log/self/stat?type=2&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}', readonly_paths: [/api/status] }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation: &usage_stats
@@ -233,18 +208,17 @@ capabilities:
         - { path: rpm, label: 请求速率, format: number }
         - { path: tpm, label: token 速率, format: number }
     output: &stats_output
-      quota: { from: $.data.quota, type: number, transform: quota_to_usd, unit: USD, scope: period, sensitivity: financial }
+      quota: { from: $.data.quota, type: number, schema: { type: [number, 'null'], x-units: [USD, quota] }, unit: USD, scope: period, sensitivity: financial }
       rpm: { from: $.data.rpm, type: number, unit: requests_per_minute }
       tpm: { from: $.data.tpm, type: number, unit: tokens_per_minute }
 
   - id: system.status
-    roles: [admin]
     kind: query
     effect: read
     cache: { ttl: 30 }
     title: 管理员系统健康
     description: 检查站点数据库和服务可用性，不调用任何渠道测试或更新接口
-    request: { method: GET, path: /api/status/test }
+    request: { method: ADAPTER, path: /api/status/test }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation:
@@ -255,7 +229,6 @@ capabilities:
       available: { from: $.success, type: boolean }
 
   - id: channel.list
-    roles: [admin]
     kind: query
     effect: read
     cache: { ttl: 60 }
@@ -267,7 +240,7 @@ capabilities:
       properties:
         page: { type: integer, minimum: 1, maximum: 100000, default: 1, title: 页码 }
         page_size: { type: integer, minimum: 1, maximum: 100, default: 20, title: 每页条数 }
-    request: { method: GET, path: '/api/channel/?p={{input.page}}&page_size={{input.page_size}}' }
+    request: { method: ADAPTER, path: '/api/channel/?p={{input.page}}&page_size={{input.page_size}}' }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation:
@@ -302,7 +275,6 @@ capabilities:
               models: { type: string }
 
   - id: channel.balance
-    roles: [admin]
     kind: query
     effect: read
     cache: { ttl: 60 }
@@ -314,7 +286,7 @@ capabilities:
       required: [channel_id]
       properties:
         channel_id: { type: integer, minimum: 1, title: 渠道 ID }
-    request: { method: GET, path: '/api/channel/{{input.channel_id}}' }
+    request: { method: ADAPTER, path: '/api/channel/{{input.channel_id}}' }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation:
@@ -330,7 +302,6 @@ capabilities:
       balance_updated_time: { from: $.data.balance_updated_time, type: integer, unit: unix_seconds }
 
   - id: admin.logs
-    roles: [admin]
     kind: query
     effect: read
     cache: null
@@ -347,28 +318,26 @@ capabilities:
         end_timestamp: { type: integer, minimum: 1, title: 结束时间（Unix 秒） }
         model_name: { type: string, maxLength: 150, default: '', title: 模型筛选（留空不限） }
         channel_id: { type: integer, minimum: 0, default: 0, title: 渠道 ID（0 表示全部） }
-    request: { method: GET, path: '/api/log/?type=2&p={{input.page}}&page_size={{input.page_size}}&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}&channel={{input.channel_id}}' }
+    request: { method: ADAPTER, path: '/api/log/?type=2&p={{input.page}}&page_size={{input.page_size}}&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}&channel={{input.channel_id}}' }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation: *usage_table
     output: *usage_output
 
   - id: admin.usage
-    roles: [admin]
     kind: query
     effect: read
     cache: null
     title: 管理员时段用量
     description: 按时间、渠道与模型统计整个站点消耗
     input: *admin_usage_input
-    request: { method: GET, path: '/api/log/stat?type=2&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}&channel={{input.channel_id}}' }
+    request: { method: ADAPTER, path: '/api/log/stat?type=2&start_timestamp={{input.start_timestamp}}&end_timestamp={{input.end_timestamp}}&model_name={{input.model_name}}&channel={{input.channel_id}}', readonly_paths: [/api/status] }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation: *usage_stats
     output: *stats_output
 
   - id: admin.users
-    roles: [admin]
     kind: query
     effect: read
     cache: null
@@ -380,7 +349,7 @@ capabilities:
       properties:
         page: { type: integer, minimum: 1, maximum: 100000, default: 1, title: 页码 }
         page_size: { type: integer, minimum: 1, maximum: 100, default: 20, title: 每页条数 }
-    request: { method: GET, path: '/api/user/?p={{input.page}}&page_size={{input.page_size}}' }
+    request: { method: ADAPTER, path: '/api/user/?p={{input.page}}&page_size={{input.page_size}}' }
     success_when: '$.success == true'
     auth_failed_when: 'status == 401 or status == 403'
     presentation:

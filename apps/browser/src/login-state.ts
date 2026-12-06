@@ -11,7 +11,10 @@
 // A failed or timed-out wait never reads as success or as "no data": it ends in
 // `timeout` with a reason (design: 登录失效显示 needs_auth，不返回空数据).
 
-import type { LoginCondition, LoginResult } from '@owngate/browser-runtime'
+import { loginConditionSchema, loginConditionsSchema, type LoginCondition } from '@owngate/core'
+import type { LoginResult } from '@owngate/browser-runtime'
+
+export { MAX_LOGIN_CONDITIONS } from '@owngate/core'
 
 export type LoginStatus = 'pending' | 'success' | 'timeout' | 'idle'
 
@@ -102,57 +105,26 @@ export class LoginStateTracker {
   }
 }
 
-/** Upper bound on conditions in one success_when; manifests need a handful. */
-export const MAX_LOGIN_CONDITIONS = 20
-
 /**
- * Validate a `success_when` from an RPC body: a non-empty array of conditions,
- * any one of which proves login (design §13.1). The server translates the
- * manifest's `any: [...]` form into this array.
+ * Validate the normalized `success_when` sent by the server. Compilation and RPC
+ * use the same condition shapes, required strings and array limits.
  */
 export function parseLoginConditions(
   input: unknown,
 ): { ok: true; conditions: LoginCondition[] } | { ok: false; error: string } {
-  if (!Array.isArray(input)) return { ok: false, error: 'success_when must be an array' }
-  if (input.length === 0) return { ok: false, error: 'success_when must not be empty' }
-  if (input.length > MAX_LOGIN_CONDITIONS) {
-    return { ok: false, error: `success_when has more than ${MAX_LOGIN_CONDITIONS} conditions` }
-  }
-  const conditions: LoginCondition[] = []
-  for (const [i, raw] of input.entries()) {
-    const parsed = parseLoginCondition(raw)
-    if (!parsed.ok) return { ok: false, error: `success_when[${i}]: ${parsed.error}` }
-    conditions.push(parsed.condition)
-  }
-  return { ok: true, conditions }
+  const parsed = loginConditionsSchema.safeParse(input)
+  if (parsed.success) return { ok: true, conditions: parsed.data }
+  const issue = parsed.error.issues[0]!
+  const path = issue.path.map(part => typeof part === 'number' ? `[${part}]` : `.${part}`).join('')
+  return { ok: false, error: `success_when${path}: ${issue.message}` }
 }
 
-/** Validate one condition of a `success_when` array. */
+/** Validate one normalized condition through the shared contract. */
 export function parseLoginCondition(
   input: unknown,
 ): { ok: true; condition: LoginCondition } | { ok: false; error: string } {
-  if (typeof input !== 'object' || input === null) {
-    return { ok: false, error: 'condition must be an object' }
-  }
-  const c = input as Record<string, unknown>
-  if (c['type'] === 'cookie') {
-    const name = c['name']
-    const domain = c['domain']
-    if (!isNonEmpty(name) || !isNonEmpty(domain)) {
-      return { ok: false, error: 'cookie condition needs non-empty name and domain' }
-    }
-    return { ok: true, condition: { type: 'cookie', name, domain } }
-  }
-  if (c['type'] === 'url_not_contains') {
-    const pattern = c['pattern']
-    if (!isNonEmpty(pattern)) {
-      return { ok: false, error: 'url_not_contains condition needs a non-empty pattern' }
-    }
-    return { ok: true, condition: { type: 'url_not_contains', pattern } }
-  }
-  return { ok: false, error: "type must be 'cookie' or 'url_not_contains'" }
-}
-
-function isNonEmpty(v: unknown): v is string {
-  return typeof v === 'string' && v.trim().length > 0
+  const parsed = loginConditionSchema.safeParse(input)
+  return parsed.success
+    ? { ok: true, condition: parsed.data }
+    : { ok: false, error: parsed.error.issues[0]!.message }
 }

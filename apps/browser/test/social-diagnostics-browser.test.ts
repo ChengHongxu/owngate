@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { chromium, type Browser } from 'playwright'
 import { BrowserDiagnostics } from '../src/diagnostics.js'
-import { captureSocial } from '../src/social/capture.js'
+import { captureSocial, sites } from './social-sites.js'
 
 describe.runIf(process.env['OWNGATE_REAL_BROWSER_TEST'] === '1')('real Chromium execution failure locations', () => {
   let browser: Browser
@@ -14,7 +14,7 @@ describe.runIf(process.env['OWNGATE_REAL_BROWSER_TEST'] === '1')('real Chromium 
       ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><body>Local history fixture</body>' }) : route.abort())
     const diagnostics = new BrowserDiagnostics()
     try {
-      const result = await captureSocial(context, 'bilibili', 'history.list', { limit: 1 }, 200, undefined, { maxScrolls: 0 }, diagnostics)
+      const result = await captureSocial(context, sites.bilibili, 'history.list', { limit: 1 }, 200, undefined, { maxScrolls: 0 }, diagnostics)
       const steps = diagnostics.finish()
       expect(result.error?.code).toBe('PARSE_FAILED')
       expect(steps).toEqual([
@@ -36,7 +36,7 @@ describe.runIf(process.env['OWNGATE_REAL_BROWSER_TEST'] === '1')('real Chromium 
     })
     const diagnostics = new BrowserDiagnostics()
     try {
-      const result = await captureSocial(context, 'bilibili', 'feed.list', { source: 'recommended', limit: 1 }, 300, undefined, { maxScrolls: 0 }, diagnostics)
+      const result = await captureSocial(context, sites.bilibili, 'feed.list', { source: 'recommended', limit: 1 }, 300, undefined, { maxScrolls: 0 }, diagnostics)
       const steps = diagnostics.finish()
       expect(result.error?.code).toBe('PARSE_FAILED')
       expect(steps.find(step => step.id === 'browser.capture')).toMatchObject({ status: 'success', detail: expect.stringContaining('HTTP 200') })
@@ -51,7 +51,7 @@ describe.runIf(process.env['OWNGATE_REAL_BROWSER_TEST'] === '1')('real Chromium 
       ? route.fulfill({ status: 404, contentType: 'text/html', body: '<!doctype html><body>Not found</body>' }) : route.abort())
     const diagnostics = new BrowserDiagnostics()
     try {
-      const result = await captureSocial(context, 'bilibili', 'history.list', { limit: 1 }, 1000, undefined, { maxScrolls: 6 }, diagnostics)
+      const result = await captureSocial(context, sites.bilibili, 'history.list', { limit: 1 }, 1000, undefined, { maxScrolls: 6 }, diagnostics)
       const steps = diagnostics.finish()
       expect(result.error?.code).toBe('UPSTREAM_ERROR')
       expect(result.error?.what_happened).toContain('HTTP 404')
@@ -77,7 +77,7 @@ describe.runIf(process.env['OWNGATE_REAL_BROWSER_TEST'] === '1')('real Chromium 
     })
     const diagnostics = new BrowserDiagnostics()
     try {
-      const result = await captureSocial(context, 'bilibili', 'history.list', { limit: 1 }, 1000, undefined, { maxScrolls: 0 }, diagnostics)
+      const result = await captureSocial(context, sites.bilibili, 'history.list', { limit: 1 }, 1000, undefined, { maxScrolls: 0 }, diagnostics)
       const steps = diagnostics.finish()
       expect(result.error?.code).toBe('PARSE_FAILED')
       expect(steps.find(step => step.id === 'browser.capture')).toMatchObject({

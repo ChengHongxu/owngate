@@ -11,9 +11,8 @@ import { RemoteLoginPage } from './pages/RemoteLoginPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { ClientsPage } from './pages/ClientsPage'
 import { OverviewPage, TasksPage, ProposalsPage, AuditPage } from './pages/ProductPages'
-import { MonitorsPage } from './pages/MonitorsPage'
-import { ExtensionsPage } from './pages/ExtensionsPage'
-import { McpToolsPage } from './pages/McpToolsPage'
+import { PluginsPage } from './pages/PluginsPage'
+import { productApi, type OverviewData } from './lib/product-api'
 import { BootstrapPage, LoginPage } from './pages/LoginPage'
 import { StepUpDialog } from './components/StepUpDialog'
 import { Icon } from './components/Icon'
@@ -122,6 +121,18 @@ function Shell({ status }: { status: AuthStatus }) {
     },
   })
 
+  const overview = useQuery<OverviewData>({
+    queryKey: ['overview'],
+    queryFn: productApi.overview,
+    enabled: false,
+  })
+  const pendingProposals = overview.data?.pending_proposals ?? 0
+  const runningTasks = overview.data?.running_tasks ?? overview.data?.tasks.filter(t => ['pending', 'running'].includes(t.status)).length ?? 0
+
+  const badgeFor = (page: string): number => (
+    page === 'proposals' ? pendingProposals : page === 'tasks' ? runningTasks : 0
+  )
+
   const sidebarContent = (mobile: boolean) => (
     <>
       <div className="sidebar-head">
@@ -134,9 +145,10 @@ function Shell({ status }: { status: AuthStatus }) {
             <h2 className="nav-group-label">{group.label}</h2>
             {group.items.map(item => {
               const active = isNavigationActive(item.page, pathname)
+              const count = badgeFor(item.page)
               return <Link key={item.page} to={pagePaths[item.page]} className={`nav-item${active ? ' active' : ''}`}
                 activeOptions={{ exact: item.page === 'overview', includeSearch: false }}
-                aria-current={active ? 'page' : undefined} onClick={mobile ? closeMenu : undefined}><Icon name={item.page} size={18} /><span>{item.label}</span></Link>
+                aria-current={active ? 'page' : undefined} onClick={mobile ? closeMenu : undefined}><Icon name={item.page} size={18} /><span>{item.label}</span>{count > 0 && <span className={`nav-badge${item.page === 'proposals' ? ' nav-badge-warn' : ''}`} aria-hidden="true">{count > 99 ? '99+' : count}</span>}</Link>
             })}
           </div>
         ))}
@@ -154,6 +166,7 @@ function Shell({ status }: { status: AuthStatus }) {
     <AuthStatusContext.Provider value={status}>
       <div className="app-shell">
         <a className="skip-link" href="#main-content">跳到主内容</a>
+        <StepUpDialog status={status} onOpenSecurity={() => void navigate({ to: '/settings/security' })} />
         <aside className="sidebar">{sidebarContent(false)}</aside>
         <div className="main-shell">
           <header className="mobile-topbar">
@@ -173,7 +186,6 @@ function Shell({ status }: { status: AuthStatus }) {
           }}>
           <aside className="sidebar sidebar-drawer">{sidebarContent(true)}</aside>
         </dialog>
-        <StepUpDialog status={status} onOpenSecurity={() => void navigate({ to: '/settings/security' })} />
       </div>
     </AuthStatusContext.Provider>
   )
@@ -184,20 +196,21 @@ function PageContent({ route }: { route: Route }) {
   const status = useContext(AuthStatusContext)
   const go = (destination: Exclude<Route, { name: 'not-found' }>) => void navigate({ to: routeHref(destination) })
   switch (route.name) {
-    case 'overview': return <OverviewPage onConnection={id => go({ name: 'connection', id })} onNavigate={name => go({ name })} />
-    case 'tasks': return <TasksPage {...(route.id !== undefined ? { selectedId: route.id } : {})} onSelect={id => go(id === undefined ? { name: 'tasks' } : { name: 'tasks', id })} />
-    case 'monitors': return <MonitorsPage />
-    case 'extensions': return <ExtensionsPage />
-    case 'mcp-tools': return <McpToolsPage />
+    case 'overview': return <OverviewPage onConnection={id => go({ name: 'connection', id })} onTask={id => go({ name: 'tasks', id })} onNavigate={name => go({ name })} />
+    case 'tasks': return <TasksPage {...(route.id !== undefined ? { selectedId: route.id } : {})} {...(route.clientId ? { clientId: route.clientId } : {})} onScope={clientId => go({ name: 'tasks', ...(clientId ? { clientId } : {}) })} onSelect={id => go({ name: 'tasks', ...(id ? { id } : {}), ...(route.clientId ? { clientId: route.clientId } : {}) })} />
+    case 'plugins': return <PluginsPage />
     case 'proposals': return <ProposalsPage />
     case 'audit': return <AuditPage />
-    case 'subscriptions': return <SubscriptionsPage />
+    case 'subscriptions': return <SubscriptionsPage
+      {...(route.create ? { createPrefill: { ...(route.connectionId ? { connectionId: route.connectionId } : {}), ...(route.capabilityId ? { capabilityId: route.capabilityId } : {}) } } : {})}
+      onClearCreatePrefill={() => go({ name: 'subscriptions' })}
+    />
     case 'connections': return <ConnectionsPage onOpen={id => go({ name: 'connection', id })} />
     case 'connection': return <ConnectionDetailPage id={route.id} onBack={() => go({ name: 'connections' })}
       onOpenScreen={id => go({ name: 'screen', id })} />
     case 'screen': return <RemoteLoginPage id={route.id} onBack={() => go({ name: 'connection', id: route.id })} />
     case 'settings': return status ? <SettingsPage status={status} section={route.section ?? 'account'} /> : null
-    case 'clients': return <ClientsPage />
+    case 'clients': return <ClientsPage initialTab={route.tab ?? 'clients'} onTabChange={tab => go({ name: 'clients', tab })} />
     case 'not-found': return <section className="card"><h1>找不到页面</h1><p className="muted">请检查地址，或返回概览。</p><Link to="/">返回概览</Link></section>
   }
 }

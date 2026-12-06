@@ -1,0 +1,63 @@
+{
+  "apiVersion": "owngate.plugin/v1",
+  "id": "owngate/xiaohongshu",
+  "name": "小红书",
+  "version": "1.0.0",
+  "publisher": "owngate",
+  "summary": "通过受管浏览器只读截获小红书个人资料与信息流笔记",
+  "engines": {
+    "owngate": ">=0.1.5",
+    "sdk": ">=0.1.5"
+  },
+  "connectors": [
+    {
+      "id": "xiaohongshu",
+      "manifest": "manifest.yaml",
+      "runtime": {
+        "name": "browser",
+        "entrypoint": "dist/adapter.mjs",
+        "browser": {
+          "account.profile": {
+            "origins": [
+              "https://www.xiaohongshu.com",
+              "https://edith.xiaohongshu.com"
+            ],
+            "selectors": [],
+            "target": "https://www.xiaohongshu.com/explore",
+            "intercept": {
+              "url_patterns": [
+                "https://edith.xiaohongshu.com/api/sns/web/v1/user/selfinfo",
+                "https://edith.xiaohongshu.com/api/sns/web/v2/user/me",
+                "https://www.xiaohongshu.com/api/sns/web/v1/user/selfinfo",
+                "https://www.xiaohongshu.com/api/sns/web/v2/user/me"
+              ],
+              "max_responses": 4,
+              "max_scrolls": 0,
+              "scroll_wait_ms": 1500
+            }
+          },
+          "feed.list": {
+            "origins": [
+              "https://www.xiaohongshu.com",
+              "https://edith.xiaohongshu.com"
+            ],
+            "selectors": [],
+            "target": "https://www.xiaohongshu.com/explore",
+            "navigations": [
+              "https://www.xiaohongshu.com/explore"
+            ],
+            "intercept": {
+              "url_patterns": [
+                "https://edith.xiaohongshu.com/api/sns/web/v1/homefeed",
+                "https://www.xiaohongshu.com/api/sns/web/v1/homefeed"
+              ],
+              "max_responses": 12,
+              "max_scrolls": 6,
+              "scroll_wait_ms": 1500
+            }
+          }
+        }
+      }
+    }
+  ]
+}

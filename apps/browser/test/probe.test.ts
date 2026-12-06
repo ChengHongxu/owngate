@@ -2,9 +2,8 @@
 
 import { describe, it, expect, beforeAll, afterEach } from 'vitest'
 import type { FastifyInstance } from 'fastify'
-import type { BrowserContext } from 'playwright'
 import { buildBrowserServer } from '../src/main.js'
-import type { ExecResult } from '../src/exec.js'
+import type { execCapability } from '../src/exec.js'
 import { workerError } from '../src/errors.js'
 import { FakeSessionManager, SECRET, post, sleep } from './helpers.js'
 
@@ -26,7 +25,7 @@ function probeBody(extra: Record<string, unknown> = {}) {
 let toClose: { app: FastifyInstance; sm: FakeSessionManager }[] = []
 
 async function setup(
-  opts: { idleTimeoutMs?: number; exec?: (ctx: BrowserContext, cap: string) => Promise<ExecResult> } = {},
+  opts: { idleTimeoutMs?: number; exec?: typeof execCapability } = {},
 ) {
   const sm = new FakeSessionManager(opts.idleTimeoutMs !== undefined ? { idleTimeoutMs: opts.idleTimeoutMs } : {})
   const { app } = await buildBrowserServer({
@@ -114,6 +113,83 @@ describe('/v1/probe', () => {
     await starting
     expect((await probing).body).toEqual({ status: 'error', reason: 'login in progress' })
     expect(sm.world.launched[0]?.ctx.page.gotoCalls).toEqual([loginUrl])
+  })
+
+  it('cancels an active probe at shutdown and drains cleanup before closing its context', async () => {
+    let entered!: () => void
+    let cancelled!: () => void
+    let unblock!: () => void
+    let release!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const aborted = new Promise<void>(resolve => { cancelled = resolve })
+    const cleanup = new Promise<void>(resolve => { release = resolve })
+    const { app, sm } = await setup({
+      exec: async (_ctx, _cap, _params, _deadline, signal) => {
+        entered()
+        await new Promise<void>(resolve => {
+          unblock = resolve
+          signal!.addEventListener('abort', () => { cancelled(); resolve() }, { once: true })
+        })
+        await cleanup
+        return { status: 'ok', data: { uid: 42 } }
+      },
+    })
+    await sm.importCookies('c1', [{ name: 'SESSDATA', value: 'v', domain: '.bilibili.com', path: '/' }])
+    const pending = probe(app, probeBody({ whoami: 'account.profile', deadline_ms: 60_000 }))
+    await started
+    const closing = app.close()
+    try {
+      await Promise.race([aborted, sleep(500).then(() => { throw new Error('probe was not cancelled') })])
+      expect(sm.world.launched[0]!.ctx.closed).toBe(false)
+    } finally {
+      unblock?.()
+      release()
+      await Promise.allSettled([closing, pending])
+    }
+    expect((await pending).body['status']).toBe('error')
+    expect(sm.world.launched[0]!.ctx.closed).toBe(true)
+  })
+
+  it.each(['goto', 'waitForLoadState'] as const)('interrupts blocked %s at shutdown and drains page cleanup under the lock', async (operation) => {
+    const { app, sm } = await setup()
+    await sm.entry('c1')
+    const context = sm.world.launched[0]!.ctx
+    const page = context.page
+    let entered!: () => void
+    let interrupt!: () => void
+    let closed!: () => void
+    let release!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const interrupted = new Promise<void>(resolve => { closed = resolve })
+    const cleanup = new Promise<void>(resolve => { release = resolve })
+    page[operation] = async () => {
+      entered()
+      await new Promise<void>(resolve => { interrupt = resolve })
+      throw new Error('page closed')
+    }
+    Object.assign(page, { close: async () => {
+      closed()
+      interrupt()
+      await cleanup
+    } })
+    const pending = probe(app, probeBody({ success_when: [NOT_LOGIN], deadline_ms: 60_000 }))
+    let closing: Promise<void> | undefined
+    try {
+      await started
+      closing = app.close()
+      await Promise.race([interrupted, sleep(500).then(() => { throw new Error('page was not interrupted') })])
+      expect(context.closed).toBe(false)
+      let finished = false
+      void closing.then(() => { finished = true })
+      await sleep(20)
+      expect(finished).toBe(false)
+    } finally {
+      interrupt?.()
+      release()
+      await Promise.allSettled([pending, closing])
+    }
+    expect((await pending).body['status']).toBe('error')
+    expect(context.closed).toBe(true)
   })
 
   it('with whoami, success gives the account', async () => {

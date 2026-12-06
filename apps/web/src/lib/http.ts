@@ -11,6 +11,7 @@ export class ApiError extends Error {
     readonly code: string | undefined,
     message: string,
     readonly nextStep?: string,
+    readonly details?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -49,7 +50,13 @@ export function toApiError(status: number, statusText: string, body: unknown, te
   const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined)
   const message =
     str(b['what_happened']) ?? str(b['message']) ?? str(b['error']) ?? str(nested['message']) ?? (text !== '' ? text : statusText)
-  return new ApiError(status, str(b['code']) ?? str(nested['code']), message, str(b['next_step']) ?? str(nested['next_step']))
+  return new ApiError(
+    status,
+    str(b['code']) ?? str(nested['code']),
+    message,
+    str(b['next_step']) ?? str(nested['next_step']),
+    typeof body === 'object' && body !== null && !Array.isArray(body) ? b : undefined,
+  )
 }
 
 /**

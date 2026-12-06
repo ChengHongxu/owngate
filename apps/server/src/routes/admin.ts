@@ -4,38 +4,46 @@
 // every /admin/* route and step-up for the ones in STEP_UP_ROUTES (§8.4).
 // The in-memory maps are the read path for invoke(); the DB is written first
 // and main.ts reloads the maps from it at startup.
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { Ajv } from 'ajv';
+import type { ValidateFunction } from 'ajv';
 import type { DbClient } from '@owngate/db';
 import type { Vault, SecretRedactor } from '@owngate/vault';
 import { vaultContext } from '@owngate/vault';
-import type { Capability, ComparisonView, Connection, Client, Grant, InvokeRequest, ResultEnvelope, SupportState } from '@owngate/core';
+import { schemaForValidation } from '@owngate/core';
+import type { Capability, Connection, Client, ConnectionAdmission, Grant, InvokeRequest, ResultEnvelope, SupportState } from '@owngate/core';
 import { randomBytes, createHash } from 'node:crypto';
+import { resolveHttpBase, type CompiledConnector } from '@owngate/connector-runtime';
 import type { ConnectorRegistry } from '../registry.js';
 import type { BrowserClient, CookieItem } from '../browser-client.js';
 import { egressPolicy } from '../egress-policy.js';
 import type { ConnectionVerifier } from '../verification.js';
 import { connectionView, effectiveCapabilityState } from '../connection-status.js';
+import type { ConnectionCleanupSummary } from '../domains/store.js';
 
 function normalizeConfig(input: Record<string, unknown>, schema?: Record<string, unknown>): Record<string, unknown> {
   if (!schema) return { ...input };
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(input)) if (!(key in schema)) throw new Error(`Unknown configuration field: ${key}`);
   for (const [key, raw] of Object.entries(schema)) {
-    const field = raw as { type?: string; default?: unknown; required?: boolean; format?: string; minimum?: number; enum?: unknown[] };
+    const field = raw as { type?: string; default?: unknown; required?: boolean | string[]; 'x-form-required'?: boolean; format?: string; minimum?: number; maximum?: number; minLength?: number; maxLength?: number; enum?: unknown[] };
+    const required = field['x-form-required'] ?? (field.required === true);
     let value = input[key] ?? field.default;
     if (value === undefined || value === '') {
-      if (field.required) throw new Error(`Missing configuration field: ${key}`);
+      if (required) throw new Error(`Missing configuration field: ${key}`);
       continue;
     }
     if (field.type === 'number' || field.type === 'integer') {
       if (typeof value === 'string') value = Number(value);
       if (typeof value !== 'number' || !Number.isFinite(value) || (field.type === 'integer' && !Number.isInteger(value))) throw new Error(`${key} must be a ${field.type}`);
       if (field.minimum !== undefined && value < field.minimum) throw new Error(`${key} must be at least ${field.minimum}`);
+      if (field.maximum !== undefined && value > field.maximum) throw new Error(`${key} must be at most ${field.maximum}`);
     } else if (field.type === 'string') {
       if (typeof value !== 'string') throw new Error(`${key} must be a string`);
-      value = value.trim();
-      if (!value) {
-        if (field.required) throw new Error(`Missing configuration field: ${key}`);
+      const normalized = value.trim();
+      value = normalized;
+      if (!normalized) {
+        if (required) throw new Error(`Missing configuration field: ${key}`);
         continue;
       }
     } else if ((field.type === 'array' && !Array.isArray(value)) || (field.type === 'object' && (typeof value !== 'object' || value === null || Array.isArray(value)))) throw new Error(`${key} must be a ${field.type}`);
@@ -46,14 +54,52 @@ function normalizeConfig(input: Record<string, unknown>, schema?: Record<string,
       if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error(`${key} must be an HTTP URL without credentials`);
       value = parsed.href.replace(/\/$/, '');
     }
+    if (field.type === 'string' && typeof value === 'string') {
+      const length = [...value].length;
+      if (field.minLength !== undefined && length < field.minLength) throw new Error(`${key} must contain at least ${field.minLength} characters`);
+      if (field.maxLength !== undefined && length > field.maxLength) throw new Error(`${key} must contain at most ${field.maxLength} characters`);
+    }
     if (field.enum && !field.enum.includes(value)) throw new Error(`${key} is not an allowed value`);
     out[key] = value;
   }
   return out;
 }
 
+const configValidators = new WeakMap<NonNullable<CompiledConnector['configSchema']>, { validator: Ajv; validate: ValidateFunction }>();
+
+function normalizeConnectionConfig(input: Record<string, unknown>, connector?: CompiledConnector): Record<string, unknown> {
+  if (!connector?.configSchema) return normalizeConfig(input, connector?.config);
+  const hostFields = new Set(connector.configHostFields ?? []);
+  const fields = connector.config ?? {};
+  const hostSchema = Object.fromEntries(Object.entries(fields).filter(([key]) => hostFields.has(key)));
+  const hostInput = Object.fromEntries(Object.entries(input).filter(([key]) => hostFields.has(key)));
+  const declarationInput = Object.fromEntries(Object.entries(input).filter(([key]) => !hostFields.has(key)));
+  const normalized = { ...declarationInput };
+  for (const [key, raw] of Object.entries(fields)) {
+    if (hostFields.has(key) || typeof raw !== 'object' || raw === null) continue;
+    const field = raw as { type?: string; default?: unknown };
+    if (!Object.hasOwn(normalized, key) && field.default !== undefined) normalized[key] = structuredClone(field.default);
+    const value = normalized[key];
+    if ((field.type === 'number' || field.type === 'integer') && typeof value === 'string' && value.trim() !== '') {
+      const number = Number(value);
+      if (!Number.isFinite(number)) throw new Error(`${key} must be a finite ${field.type}`);
+      normalized[key] = number;
+    }
+  }
+  let compiled = configValidators.get(connector.configSchema);
+  if (!compiled) {
+    const validator = new Ajv({ strict: false, validateFormats: false });
+    compiled = { validator, validate: validator.compile(schemaForValidation(connector.configSchema)) };
+    configValidators.set(connector.configSchema, compiled);
+  }
+  if (!compiled.validate(normalized))
+    throw new Error('Invalid connector configuration: ' + compiled.validator.errorsText(compiled.validate.errors));
+  return { ...normalized, ...normalizeConfig(hostInput, hostSchema) };
+}
+
 interface AdminDeps {
   db: DbClient;
+  admission?: ConnectionAdmission;
   vault: Vault;
   connectionMap: Map<string, Connection>;
   clientMap: Map<string, Client>;
@@ -67,6 +113,7 @@ interface AdminDeps {
   verifier: ConnectionVerifier;
   audit: (entry: { action: string; target?: string; detail?: unknown; client_id?: string }) => void;
   cancelConnection?: (id: string) => Promise<unknown>;
+  cleanupConnectionResources?: (id: string) => Promise<ConnectionCleanupSummary>;
   grantScopes?: (connectorId: string) => string[];
   isRuntimeConnector?: (id: string) => boolean;
   notifyChanged?: (clientId?: string) => Promise<void>;
@@ -74,6 +121,12 @@ interface AdminDeps {
 
 export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps) {
   const { connectionMap, clientMap, grantMap, connectorRegistry } = deps;
+  const admitted = async <T>(id: string, reply: FastifyReply, operation: () => Promise<T>) => {
+    const release = deps.admission?.enter(id);
+    if (deps.admission && !release) return reply.status(409).send({ code: 'CONNECTION_MAINTENANCE', error: '连接正在维护' });
+    try { return await operation(); }
+    finally { release?.(); }
+  };
 
   const persistStates = async (connection: Connection, states: Record<string, SupportState>) => {
     const now = new Date(Math.max(Date.now(), (Date.parse(connection.updated_at) || 0) + 1)).toISOString();
@@ -82,7 +135,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     connection.updated_at = now;
     await deps.notifyChanged?.();
   };
-  const verifyConnection = (connection: Connection, userId: string, selected?: { capability_id: string; input?: unknown }) => deps.verifier.verify(connection.id, userId, selected);
+  const verifyConnection = (connection: Connection, userId: string, selected?: { capability_id: string; input?: unknown }, client_id?: string) => deps.verifier.verify(connection.id, userId, selected, client_id === undefined ? undefined : { client_id });
 
   // ── Connections ────────────────────────────────────────────────────────
 
@@ -98,9 +151,14 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
       transport: string;
       has_auth: boolean;
       has_login: boolean;
-      views?: ComparisonView[];
       config?: Record<string, unknown>;
-      auth?: { type: string; fields?: Record<string, unknown> };
+      auth?: CompiledConnector['auth'];
+      authFlow?: CompiledConnector['authFlow'];
+      presenceMode?: CompiledConnector['presenceMode'];
+      authDeclaration?: CompiledConnector['authDeclaration'];
+      resources?: CompiledConnector['resources'];
+      configSchema?: CompiledConnector['configSchema'];
+      extensions?: CompiledConnector['extensions'];
     }> = [];
     for (const entry of connectorRegistry.listManifests()) {
       connectors.push({
@@ -109,9 +167,14 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
         transport: entry.compiled.transport,
         has_auth: entry.compiled.auth !== undefined,
         has_login: entry.compiled.login !== undefined,
-        ...(entry.compiled.views !== undefined ? { views: entry.compiled.views } : {}),
         ...(entry.compiled.config !== undefined ? { config: entry.compiled.config } : {}),
         ...(entry.compiled.auth !== undefined ? { auth: entry.compiled.auth } : {}),
+        ...(entry.compiled.authFlow !== undefined ? { authFlow: entry.compiled.authFlow } : {}),
+        ...(entry.compiled.presenceMode !== undefined ? { presenceMode: entry.compiled.presenceMode } : {}),
+        ...(entry.compiled.authDeclaration !== undefined ? { authDeclaration: entry.compiled.authDeclaration } : {}),
+        ...(entry.compiled.resources !== undefined ? { resources: entry.compiled.resources } : {}),
+        ...(entry.compiled.configSchema !== undefined ? { configSchema: entry.compiled.configSchema } : {}),
+        ...(entry.compiled.extensions !== undefined ? { extensions: entry.compiled.extensions } : {}),
       });
     }
     return { connectors };
@@ -146,7 +209,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     }
     if (request.body.scope === 'organization' && request.body.confirm_organization !== true) return reply.status(400).send({ code: 'ORGANIZATION_CONFIRMATION_REQUIRED', error: '请确认有权接入此组织账户' });
     let config: Record<string, unknown>;
-    try { config = normalizeConfig(request.body.config, manifest.compiled.config); }
+    try { config = normalizeConnectionConfig(request.body.config, manifest.compiled); }
     catch (error) { return reply.status(400).send({ code: 'INVALID_PARAMS', error: (error as Error).message }); }
 
     // Ensure connector row exists (foreign key requires it)
@@ -170,7 +233,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
       tags: [...new Set(request.body.tags ?? [])],
     };
     for (const cap of connectorRegistry.listCapabilities(conn.connector_id, conn)) {
-      capability_states[cap.id] = (cap.kind === 'action' && cap.execution?.mode !== 'durable') || cap.support.status === 'disabled' ? { status: 'disabled' }
+      capability_states[cap.id] = cap.support.status === 'disabled' ? { status: 'disabled' }
         : cap.support.status === 'unsupported' ? { ...cap.support } : { status: 'unverified' };
     }
     await deps.db.createConnection({ id, connector_id: conn.connector_id, label: conn.label, config: conn.config, capability_states, scope: conn.scope!, tags: conn.tags! });
@@ -181,15 +244,49 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     return reply.status(201).send(connectionView(conn, connectorRegistry));
   });
 
-  app.delete<{ Params: { id: string } }>('/admin/connections/:id', async (request, reply) => {
+  app.delete<{ Params: { id: string } }>('/admin/connections/:id', { config: { stepUp: true } }, async (request, reply) => {
+    return admitted(request.params.id, reply, async () => {
     const { id } = request.params;
-    if (!connectionMap.has(id)) return reply.status(404).send({ error: 'Not found' });
+    const conn = connectionMap.get(id);
+    if (!conn) return reply.status(404).send({ error: 'Not found' });
     await deps.cancelConnection?.(id);
     // Grants and credentials cascade in the DB; mirror that in memory so the
     // connection does not come back at the next restart.
     await deps.db.deleteConnection(id);
     connectionMap.delete(id);
-    await deps.browserClient.closeSession(id).catch(() => undefined);
+    const resourceCleanup = await deps.cleanupConnectionResources?.(id);
+
+    let browserProfile:
+      | { status: 'deleted'; removed: boolean }
+      | { status: 'skipped'; reason: string }
+      | { status: 'failed'; error: string };
+    if (deps.browserClient.deleteProfile) {
+      try {
+        const res = await deps.browserClient.deleteProfile(id);
+        browserProfile = { status: 'deleted', removed: res.removed ?? true };
+      } catch (error) {
+        await deps.browserClient.closeSession(id).catch(() => undefined);
+        const message = deps.secrets.redact(error instanceof Error ? error.message : String(error));
+        request.log.warn(
+          { connection_id: id, connector_id: conn.connector_id, err: message },
+          'Failed to clean up browser profile for deleted connection',
+        );
+        browserProfile = { status: 'failed', error: message };
+      }
+    } else {
+      try {
+        await deps.browserClient.closeSession(id);
+        browserProfile = { status: 'skipped', reason: 'delete_profile_unsupported' };
+      } catch (error) {
+        const message = deps.secrets.redact(error instanceof Error ? error.message : String(error));
+        request.log.warn(
+          { connection_id: id, connector_id: conn.connector_id, err: message },
+          'Failed to close browser session for deleted connection',
+        );
+        browserProfile = { status: 'failed', error: message };
+      }
+    }
+
     connectorRegistry.clearCredentials(id);
     deps.secrets.unregister(id);
     await deps.invalidateCache();
@@ -197,23 +294,40 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
       const kept = grants.filter((g) => g.connection_id !== id);
       if (kept.length !== grants.length) grantMap.set(clientId, kept);
     }
-    await deps.audit({ action: 'connection.deleted', target: id });
+    const cleanup = {
+      ...(resourceCleanup ? { resources: resourceCleanup } : {}),
+      browser_profile: browserProfile,
+    };
+    await deps.audit({
+      action: 'connection.deleted',
+      target: id,
+      detail: {
+        connector_id: conn.connector_id,
+        ...cleanup,
+      },
+    });
     await deps.notifyChanged?.();
-    return reply.send({ ok: true });
+    return reply.send({ ok: true, cleanup });
+    });
   });
 
   app.patch<{ Params: { id: string }; Body: { config: Record<string, unknown>; label?: string } }>('/admin/connections/:id', {
     schema: { body: { type: 'object', required: ['config'], additionalProperties: false,
       properties: { config: { type: 'object' }, label: { type: 'string', minLength: 1 } } } },
-  }, async (request, reply) => {
+  }, async (request, reply) => admitted(request.params.id, reply, async () => {
     const conn = connectionMap.get(request.params.id);
     if (!conn) return reply.status(404).send({ code: 'CONNECTION_NOT_FOUND' });
     const manifest = connectorRegistry.getManifest(conn.connector_id);
     let config: Record<string, unknown>;
-    try { config = normalizeConfig(request.body.config, manifest?.compiled.config); }
+    try { config = normalizeConnectionConfig(request.body.config, manifest?.compiled); }
     catch (error) { return reply.status(400).send({ code: 'INVALID_PARAMS', error: (error as Error).message }); }
-    // Changing a destination must not silently send existing credentials to it.
-    if (config['base_url'] !== conn.config['base_url'] || config['endpoint'] !== conn.config['endpoint'] || JSON.stringify(config['allowed_endpoints']) !== JSON.stringify(conn.config['allowed_endpoints'])) {
+    // Bind credentials to the declared base, including tenant-specific paths.
+    let destinationChanged = false;
+    if (manifest?.compiled.http) {
+      try { destinationChanged = resolveHttpBase(manifest.compiled.http.base, config).href !== resolveHttpBase(manifest.compiled.http.base, conn.config).href; }
+      catch { destinationChanged = true; }
+    }
+    if (destinationChanged || config['base_url'] !== conn.config['base_url'] || config['endpoint'] !== conn.config['endpoint'] || JSON.stringify(config['allowed_endpoints']) !== JSON.stringify(conn.config['allowed_endpoints'])) {
       await deps.db.deleteCredentials(conn.id);
       connectorRegistry.clearCredentials(conn.id);
       deps.secrets.unregister(conn.id);
@@ -222,14 +336,16 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     conn.config = config;
     if (request.body.label !== undefined) conn.label = request.body.label;
     const states = Object.fromEntries(connectorRegistry.listCapabilities(conn.connector_id, conn).map((cap) => [cap.id,
-      (cap.kind === 'action' && cap.execution?.mode !== 'durable') || cap.support.status === 'disabled' || conn.capability_states[cap.id]?.status === 'disabled' ? { status: 'disabled' as const }
+      cap.support.status === 'disabled' || conn.capability_states[cap.id]?.status === 'disabled' ? { status: 'disabled' as const }
         : cap.support.status === 'unsupported' || conn.capability_states[cap.id]?.status === 'unsupported' ? { status: 'unsupported' as const } : { status: 'unverified' as const }]));
     await persistStates(conn, states);
     await deps.invalidateCache();
     return connectionView(conn, connectorRegistry);
-  });
+  }));
 
-  app.post<{ Params: { id: string }; Body?: { capability_id: string; input?: unknown } }>('/admin/connections/:id/verify', async (request, reply) => {
+  app.post<{ Params: { id: string }; Querystring: { client_id?: string }; Body?: { capability_id: string; input?: unknown } }>('/admin/connections/:id/verify', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { client_id: { type: 'string', minLength: 1, pattern: '\\S' } } } },
+  }, async (request, reply) => {
     const userId = await deps.getAdminUserId(request);
     if (!userId) return reply.status(401).send({ code: 'NO_SESSION' });
     const conn = connectionMap.get(request.params.id);
@@ -237,7 +353,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     const selected = request.body;
     const capability = selected && typeof selected.capability_id === 'string' ? connectorRegistry.getCapability(conn.connector_id, selected.capability_id, conn) : undefined;
     if (selected && (!capability || capability.kind !== 'query' || capability.effect !== 'read')) return reply.status(400).send({ code: 'INVALID_PARAMS', error: '请选择当前连接可用的只读查询能力' });
-    return verifyConnection(conn, userId, selected);
+    return verifyConnection(conn, userId, selected, request.query.client_id);
   });
 
   // ── Connection credentials ─────────────────────────────────────────────
@@ -264,7 +380,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
         },
       },
     },
-  }, async (request, reply) => {
+  }, async (request, reply) => admitted(request.params.id, reply, async () => {
     const { id } = request.params;
     const conn = connectionMap.get(id);
     if (!conn) return reply.status(404).send({ error: 'Connection not found' });
@@ -321,7 +437,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
 
     if (deps.isRuntimeConnector?.(conn.connector_id)) return reply.send({ ok: true, verified: false, capability_states: conn.capability_states });
     return reply.send({ ok: true, ...(await verifyConnection(conn, userId)) });
-  });
+  }));
 
   // ── Clients ────────────────────────────────────────────────────────────
 
@@ -424,19 +540,27 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     Body: { connector_id: string; capability: Capability };
   }>('/admin/capabilities', async (request, reply) => {
     const { connector_id, capability } = request.body
-    // Merge into the existing connector, keeping every compiled field (login
-    // in particular); only the capabilities map changes. A new connector id
-    // becomes a single-capability connector.
-    const existing = connectorRegistry.getManifest(connector_id)?.compiled
+    // Installed definitions remain authoritative when disabled or quarantined.
+    // Empty records only satisfy the foreign key for host-created connections.
+    const installed = await deps.db.rawQuery('SELECT id FROM connectors WHERE id=? AND manifest<>?', [connector_id, '{}'])
+    const entry = connectorRegistry.getManifest(connector_id)
+    if (installed.length || entry?.plugin || connectorRegistry.getPluginRuntime(connector_id) || connectorRegistry.getBuiltinDeclaration(connector_id))
+      return reply.status(409).send({ code: 'CONNECTOR_MANAGED', error: '连接器声明由安装包或宿主目录管理，请通过对应安装流程或宿主目录更新' })
+    // Merge host runtime additions while retaining the compiled declaration.
+    // A new connector id becomes a single-capability connector.
+    const existing = entry?.compiled
     const capabilities = { ...(existing?.capabilities ?? {}), [capability.id]: capability }
+    const executionBindings = { ...existing?.executionBindings,
+      [capability.id]: existing?.executionBindings[capability.id] ?? { kind: 'unavailable' as const, reason: 'missing-implementation' as const } }
     connectorRegistry.register(connector_id, existing !== undefined
-      ? { ...existing, capabilities }
+      ? { ...existing, capabilities, executionBindings }
       : {
           id: connector_id,
           version: '0.0.0',
           title: connector_id,
           transport: capability.transport,
           capabilities,
+          executionBindings,
         })
     await deps.notifyChanged?.()
     return reply.status(201).send({ ok: true, key: `${connector_id}:${capability.id}` })
@@ -475,7 +599,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     const userId = await deps.getAdminUserId(request);
     if (!userId) return reply.status(401).send({ code: 'NO_SESSION' });
     return deps.invoke({ connection_id: request.body.connection_id, capability_id: request.body.capability_id,
-      input: request.body.input ?? {}, ...(request.body.no_cache !== undefined ? { no_cache: request.body.no_cache } : {}) }, userId);
+      input: Object.hasOwn(request.body, 'input') ? request.body.input : {}, ...(request.body.no_cache !== undefined ? { no_cache: request.body.no_cache } : {}) }, userId);
   });
 
   // ── Browser sessions & login (M1) ────────────────────────────────────
@@ -499,7 +623,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
     const conn = connectionMap.get(request.body.connection_id);
     if (!conn) return reply.status(404).send({ error: 'Connection not found' });
     try {
-      const result = await deps.browserClient.openSession(conn.id, egressPolicy(conn, connectorRegistry));
+      const result = await deps.browserClient.openSession(conn.id, egressPolicy(conn, connectorRegistry, 'interactive'));
       return reply.status(201).send(result);
     } catch (e) {
       return reply.status(502).send({ error: (e as Error).message });
@@ -545,7 +669,7 @@ export async function registerAdminRoutes(app: FastifyInstance, deps: AdminDeps)
 
     try {
       const revision = conn.updated_at;
-      const result = await deps.browserClient.importCookies(connectionId, request.body.cookies, login.successWhen, egressPolicy(conn, connectorRegistry));
+      const result = await deps.browserClient.importCookies(connectionId, request.body.cookies, login.successWhen, egressPolicy(conn, connectorRegistry, 'interactive'));
       // Audit: record only name/domain, NEVER the value (design §8.4).
       deps.audit({
         action: 'cookies.import',

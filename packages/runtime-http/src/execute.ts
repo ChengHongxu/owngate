@@ -4,8 +4,8 @@
 
 import type { Connection, Capability, ResultEnvelope, FieldMeta } from '@owngate/core'
 import { err, fail, ok } from '@owngate/core'
-import { renderTemplate, evalExpr, pathGet, applyTransform, projectOutput, defaultInput } from '@owngate/connector-runtime'
-import type { OutputFieldDef } from '@owngate/connector-runtime'
+import { renderTemplate, resolveHttpBase, evalExpr, pathGet, applyTransform, projectOutput, defaultInput } from '@owngate/connector-runtime'
+import type { HttpDefinition } from './types.js'
 import { resolveHttpUrl } from './request.js'
 
 interface HttpExecResult {
@@ -28,25 +28,24 @@ export async function dispatchHttp(
   capability: Capability,
   input: unknown,
   creds: Record<string, string>,
-  manifestHttp?: {
-    base: string
-    headers?: Record<string, string>
-    rate_limit?: { rpm: number }
-    timeout_ms?: number
-  },
-  outputDefs?: Record<string, OutputFieldDef>,
-  successWhen?: string,
-  authFailedWhen?: string,
-  requestDef?: { method: string; path: string; query?: Record<string, string> },
-  discovery?: { quota_ratio: { path: string; from: string } },
+  definition?: HttpDefinition,
   fetchUpstream: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<ResultEnvelope> {
+  const manifestHttp = definition?.http
+  const requestDef = definition?.request
+  const outputDefs = definition?.output
+  const successWhen = definition?.success_when
+  const authFailedWhen = definition?.auth_failed_when
   const source = {
     connection_id: connection.id,
     connection_label: connection.label,
     capability_id: capability.id,
     support: connection.capability_states[capability.id] ?? capability.support,
   }
+
+  const cancelled = () => fail(err('CAPABILITY_DISABLED', 'Execution was cancelled locally; the upstream may still be running'), source)
+  if (signal?.aborted) return cancelled()
 
   if (!manifestHttp) {
     return fail(err('INTERNAL_ERROR', 'No HTTP manifest for this connector'), source)
@@ -64,14 +63,8 @@ export async function dispatchHttp(
   }
 
   let baseUrl: string
-  let path: string
   try {
-    const renderedBase = renderTemplate(manifestHttp.base, tplCtx)
-    if (renderedBase.warnings.length) throw new Error(renderedBase.warnings.join('; '))
-    baseUrl = renderedBase.value
-    const renderedPath = renderTemplate(requestDef.path, tplCtx, { urlEncodeInput: true })
-    if (renderedPath.warnings.length) throw new Error(renderedPath.warnings.join('; '))
-    path = renderedPath.value
+    baseUrl = resolveHttpBase(manifestHttp.base, connection.config).href
   } catch (e) {
     return fail(err('INVALID_PARAMS', `URL template error: ${(e as Error).message}`), source)
   }
@@ -101,23 +94,32 @@ export async function dispatchHttp(
   // ── Execute HTTP request ─────────────────────────────────────────────────
   let result: HttpExecResult
   try {
+    const isWriteMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(requestDef.method)
+    const hasBody = isWriteMethod && input !== undefined && input !== null
+    const requestHeaders = hasBody && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')
+      ? { 'content-type': 'application/json', ...headers }
+      : headers
     const resp = await fetchUpstream(url, {
       method: requestDef.method,
-      headers,
+      headers: requestHeaders,
+      ...(hasBody ? { body: JSON.stringify(input) } : {}),
       redirect: 'error',
-      signal: AbortSignal.timeout(manifestHttp.timeout_ms ?? 10000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(manifestHttp.timeout_ms ?? 10000)]) : AbortSignal.timeout(manifestHttp.timeout_ms ?? 10000),
     })
     const text = await resp.text()
     let body: unknown = text
     try { body = JSON.parse(text) } catch { /* keep as text */ }
     result = { status: resp.status, body }
   } catch (e) {
+    if (signal?.aborted) return cancelled()
     const msg = e instanceof Error ? e.message : String(e)
     const brokerCode = (e as { code?: string } | null)?.code
     const code = brokerCode === 'AUTH_MISSING' || brokerCode === 'CAPABILITY_DISABLED' || brokerCode === 'GRANT_REVOKED' || brokerCode === 'UPSTREAM_TIMEOUT' ? brokerCode
       : /timeout|abort/i.test(msg) ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR'
     return fail(err(code, `HTTP request failed: ${msg}`), source)
   }
+
+  if (signal?.aborted) return cancelled()
 
   // ── Evaluate success / auth-failure conditions ───────────────────────────
   const exprCtx = { response: result.body, status: result.status }
@@ -146,24 +148,9 @@ export async function dispatchHttp(
     return ok(result.body, source)
   }
 
-  let ratio = Number(connection.config['quota_per_unit'])
   const warnings: string[] = []
-  if (!(Number.isFinite(ratio) && ratio > 0) && discovery && Object.values(outputDefs).some((d) => d.transform === 'quota_to_usd')) {
-    try {
-      const statusUrl = new URL(discovery.quota_ratio.path, baseUrl)
-      if (statusUrl.origin !== new URL(baseUrl).origin) throw new Error('Discovery path escapes site origin')
-      const statusResponse = await fetchUpstream(statusUrl, {
-        headers, redirect: 'error', signal: AbortSignal.timeout(manifestHttp.timeout_ms ?? 10000),
-      })
-      if (statusResponse.ok) {
-        const rawRatio = pathGet(await statusResponse.json(), discovery.quota_ratio.from)
-        if (typeof rawRatio === 'number' && Number.isFinite(rawRatio) && rawRatio > 0) ratio = rawRatio
-      }
-    } catch { /* A failed optional discovery preserves the original quota. */ }
-  }
-
-  const outData: Record<string, unknown> = {}
-  const fields: Record<string, FieldMeta> = {}
+  const outData: Record<string, unknown> = Object.create(null)
+  const fields: Record<string, FieldMeta> = Object.create(null)
   for (const [field, def] of Object.entries(outputDefs)) {
     let value = pathGet(result.body, def.from)
     const meta: FieldMeta = {
@@ -173,19 +160,9 @@ export async function dispatchHttp(
       ...(def.sensitivity !== undefined ? { sensitivity: def.sensitivity } : {}),
       untrusted: true,
     }
-    if (def.transform === 'quota_to_usd' && !(Number.isFinite(ratio) && ratio > 0)) {
-      meta.unit = 'quota'
-      meta.reason = '换算比例未知，保留站点原始 quota'
-      warnings.push(`${field}: ${meta.reason}`)
-      outData[field] = value ?? null
-      fields[field] = meta
-      continue
-    }
     if (def.transform) {
       try {
-        value = applyTransform(def.transform, value, {
-          ...(Number.isFinite(ratio) && ratio > 0 ? { quota_per_unit: ratio } : {}),
-        })
+        value = applyTransform(def.transform, value, {})
       } catch (e) {
         return fail(err('INTERNAL_ERROR', `Transform '${def.transform}' failed: ${(e as Error).message}`), source)
       }

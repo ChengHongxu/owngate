@@ -1,0 +1,21 @@
+{
+  "apiVersion": "owngate.plugin/v1",
+  "id": "owngate/newapi",
+  "name": "New API",
+  "version": "1.1.0",
+  "publisher": "owngate",
+  "summary": "读取 New API 账户、用量、模型和管理员渠道数据",
+  "connectors": [
+    {
+      "id": "newapi",
+      "manifest": "manifest.yaml",
+      "runtime": {
+        "name": "code",
+        "entrypoint": "dist/adapter.mjs",
+        "config": [
+          "quota_per_unit"
+        ]
+      }
+    }
+  ]
+}

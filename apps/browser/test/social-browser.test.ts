@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { chromium, type Browser } from 'playwright'
-import { captureSocial } from '../src/social/capture.js'
-import type { Platform } from '../src/social/types.js'
+import { captureSocial, sites } from './social-sites.js'
+import type { Platform } from './social-sites.js'
 
 /** Opt in because ordinary unit CI does not install Chromium. These fixtures
  * execute real browser JS/response interception and never use live accounts. */
@@ -42,7 +42,7 @@ describe.runIf(process.env['OWNGATE_REAL_BROWSER_TEST'] === '1')('real Chromium 
           return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html><body><h1>Local protocol fixture</h1><a data-testid="AppTabBar_Profile_Link" href="/fixture_self">Profile</a><button role="tab" onclick="load()">For you</button><button role="tab" onclick="load()">Following</button><button onclick="load()">关注</button><script>${script}</script></body>` })
         })
         try {
-          const result = await captureSocial(context, platform, capability, own ? {} : { limit: 1, source }, 2000, undefined, { maxScrolls: 0, scrollWaitMs: 0 })
+          const result = await captureSocial(context, sites[platform], capability, own ? {} : { limit: 1, source }, 2000, undefined, { maxScrolls: 0, scrollWaitMs: 0 })
           // Bilibili's trailing-slash history URL is a real 404 and never emits
           // the history request; the no-slash entry redirects to /history.
           if (platform === 'bilibili' && capability === 'history.list') expect(navigations[0]).toBe('https://www.bilibili.com/account/history')
@@ -81,7 +81,7 @@ describe.runIf(process.env['OWNGATE_REAL_BROWSER_TEST'] === '1')('real Chromium 
       return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html><body><h1>Local recommended fixture</h1><script>${script}</script></body>` })
     })
     try {
-      const result = await captureSocial(context, 'bilibili', 'feed.list', { limit: 1, source: 'recommended' }, 2000, undefined, { maxScrolls: 0, scrollWaitMs: 0 })
+      const result = await captureSocial(context, sites.bilibili, 'feed.list', { limit: 1, source: 'recommended' }, 2000, undefined, { maxScrolls: 0, scrollWaitMs: 0 })
       expect(result.status, JSON.stringify(result)).toBe('ok')
       expect(result.data).toMatchObject({ items: [{ id: 'BV1recommended', url: 'https://www.bilibili.com/video/BV1recommended', metrics: { likes: 0, comments: 7, views: 12 } }] })
       expect(capturedRequests).toBe(1)

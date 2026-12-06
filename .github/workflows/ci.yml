@@ -23,28 +23,53 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/owngated/go.mod
+          cache: false
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm typecheck:tests
+      - name: Prepare Linux isolation for plugin and Chromium tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap util-linux xvfb x11-utils
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: pnpm test
+      - name: Verify the reverse tunnel daemon
+        working-directory: cmd/owngated
+        run: go test -race ./...
+      - name: Verify plugin packaging and standalone validation
+        run: node --test scripts/plugin-tools.test.mjs
+      - name: Verify installation grants through real local sockets
+        run: node scripts/plugin-grant-smoke.mjs
+      - name: Verify runtime shutdown and immediate database lease reacquisition
+        run: node scripts/runtime-shutdown-smoke.mjs
+      - name: Verify smoke failure outcomes and disposable fixture cleanup
+        run: node --test scripts/runtime-smoke.test.mjs scripts/plugin-smoke.test.mjs
       - name: Verify release deployment packaging
         run: |
           bash -n deploy/install.sh
           node --test scripts/release-bundle.test.mjs scripts/install.test.mjs
-      - name: Allow Chromium sandbox user namespaces on the disposable runner
-        run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
       - name: Install Chromium for local response interception tests
         run: pnpm --filter @owngate/browser exec playwright install --with-deps chromium
-      - name: Verify real Chromium interception and authenticated egress fixtures
-        run: OWNGATE_REAL_BROWSER_TEST=1 pnpm --filter @owngate/browser exec vitest run test/social-browser.test.ts test/egress-browser.test.ts
+      - name: Verify real Chromium interception, plugin isolation and authenticated egress fixtures
+        run: OWNGATE_REAL_BROWSER_TEST=1 pnpm --filter @owngate/browser exec vitest run test/social-browser.test.ts test/social-diagnostics-browser.test.ts test/chatgpt-browser.test.ts test/egress-browser.test.ts test/plugin-runtime.test.ts
+      - name: Verify signed browser plugin upgrades through real local sockets
+        run: node scripts/plugin-browser-lifecycle-smoke.mjs
+      - name: Verify browser entrypoint cancellation and repeated termination signals
+        run: node scripts/browser-shutdown-smoke.mjs
       - name: Verify QR capture preserves complete live screencast frames
         run: OWNGATE_REAL_BROWSER_TEST=1 pnpm --filter @owngate/browser-runtime exec vitest run test/screencast-browser.test.ts
       - name: Verify product flows and mobile layouts with local API fixtures
         run: node scripts/product-ui-smoke.mjs --out out/ui/product
+      - name: Verify signed plugin upload, release lifecycle and connection migration
+        run: node scripts/plugin-ui-smoke.mjs
+      - name: Verify ordinary and durable JSON input forms through real upstream calls
+        run: node scripts/capability-input-ui-smoke.mjs
       - name: Verify real MFA setup, Passkey recovery and step-up flows
         run: node scripts/auth-ui-smoke.mjs --out out/ui/auth
       - name: Verify overview states, grouped navigation and durable URLs
@@ -63,6 +88,20 @@ jobs:
         run: node scripts/settings-ui-smoke.mjs --out out/ui/settings
       - name: Verify remote login frame stability and QR refresh behavior
         run: node scripts/remote-login-ui-smoke.mjs --out out/ui/remote-login
+      - name: Upload plugin lifecycle screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-ui-smoke
+          path: out/ui/plugins
+          if-no-files-found: ignore
+      - name: Upload capability input screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capability-input-ui-smoke
+          path: out/ui/capability-input
+          if-no-files-found: ignore
       - name: Upload product UI screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -162,3 +201,6 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/http-runtime-smoke.mjs --build
+      - run: node scripts/http-runtime-cancellation-smoke.mjs
+        env:
+          HTTP_RUNTIME_SMOKE_IMAGE: owngate/http-runtime:smoke

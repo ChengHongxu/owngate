@@ -1,9 +1,12 @@
-.execution-trace { min-width: 0; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
-.execution-trace > summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; list-style: none; font-size: 13px; }
+.execution-trace { min-width: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); overflow: hidden; }
+.execution-trace > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 10px 14px; list-style: none; font-size: 13px; font-weight: 500; color: var(--text); transition: background-color 120ms ease; }
+.execution-trace > summary:hover { background: var(--surface-alt); }
 .execution-trace > summary::-webkit-details-marker { display: none; }
-.execution-trace > summary::before { content: '▸'; color: var(--muted); font-size: 11px; }
+.execution-trace > summary::before { content: '▸'; flex: 0 0 auto; width: 12px; color: var(--muted); font-size: 11px; text-align: center; }
 .execution-trace[open] > summary::before { content: '▾'; }
-.execution-trace[open] > summary { margin-bottom: 10px; }
+.execution-trace[open] > summary { margin-bottom: 0; border-bottom: 1px solid var(--border); }
+.execution-trace-body { padding: 12px 14px; }
+.execution-trace-body > p { margin: 0; }
 .execution-steps { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
 .execution-step { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: start; gap: 10px; min-width: 0; padding: 8px 0; }
 .execution-step:not(:last-child)::after { content: ''; position: absolute; top: 28px; bottom: -8px; left: 9px; width: 1px; background: var(--border); }
@@ -22,9 +25,11 @@
 .query-error { display: grid; gap: 5px; }
 .query-error p { margin: 0; }
 .query-error-code { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.query-request-failure { margin-top: 14px; }
-.result-warnings { margin-top: 8px; font-size: 13px; }
+.query-request-failure { display: grid; gap: 12px; margin-top: 4px; }
+.result-warnings { margin-top: 4px; font-size: 13px; }
 @media (max-width: 600px) {
+  .execution-trace > summary { padding: 10px 12px; }
+  .execution-trace-body { padding: 10px 12px; }
   .execution-step { gap: 8px; }
   .execution-step-time { font-size: 11px; }
   .execution-trace-id { display: block; margin-top: 3px; }

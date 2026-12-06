@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from 'qrcode.react'
 import { authApi, type AuthStatus } from '../lib/api'
@@ -98,6 +98,7 @@ function PasskeySection({ embedded }: { embedded: boolean }) {
 
 function TotpSection({ enabled, embedded }: { enabled: boolean; embedded: boolean }) {
   const qc = useQueryClient()
+  const formId = useId()
   const [enrollment, setEnrollment] = useState<{ secretBase32: string; otpauthUrl: string } | null>(null)
   const [confirmCode, setConfirmCode] = useState('')
 
@@ -168,9 +169,11 @@ function TotpSection({ enabled, embedded }: { enabled: boolean; embedded: boolea
                 }}
               >
                 <p className="muted small">用验证器 App 扫码，再输入验证码。</p>
-                <label>
+                <label htmlFor={`${formId}-totp-code`}>
                   App 显示的验证码
                   <input
+                    id={`${formId}-totp-code`}
+                    name="totp_code"
                     value={confirmCode}
                     onChange={(e) => setConfirmCode(e.target.value)}
                     inputMode="numeric"
@@ -192,8 +195,8 @@ function TotpSection({ enabled, embedded }: { enabled: boolean; embedded: boolea
             <details className="totp-manual field-help">
               <summary>无法扫码？手动添加</summary>
               <div className="form tight">
-                <label>密钥<code className="secret">{enrollment.secretBase32}</code></label>
-                <label>otpauth 链接<code className="secret">{enrollment.otpauthUrl}</code></label>
+                <div className="totp-manual-field"><span>密钥</span><code className="secret">{enrollment.secretBase32}</code></div>
+                <div className="totp-manual-field"><span>otpauth 链接</span><code className="secret">{enrollment.otpauthUrl}</code></div>
               </div>
             </details>
             {enabled && (

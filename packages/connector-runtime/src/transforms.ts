@@ -3,19 +3,9 @@
 
 export type TransformFn = (value: unknown, ctx: TransformContext) => unknown;
 
-export interface TransformContext {
-  /** quota_to_usd needs the connection's quota_per_unit ratio */
-  quota_per_unit?: number;
-}
+export interface TransformContext {}
 
 const REGISTRY: Record<string, TransformFn> = {
-  // Convert API quota units to USD. Returns null if ratio unknown.
-  quota_to_usd(value, ctx) {
-    if (typeof value !== 'number') return null;
-    if (ctx.quota_per_unit === undefined || ctx.quota_per_unit <= 0) return null;
-    return value / ctx.quota_per_unit;
-  },
-
   seconds_to_ms(value) {
     if (typeof value !== 'number') return null;
     return value * 1000;

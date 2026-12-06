@@ -113,6 +113,8 @@ describe('admin gate — step-up routes', () => {
     expect(isStepUpRoute('POST', '/admin/screen/:connectionId/open')).toBe(true);
     // Parameter names do not matter for matching.
     expect(isStepUpRoute('POST', '/admin/connections/:id/cookies')).toBe(true);
+    expect(isStepUpRoute('DELETE', '/admin/connections/:id')).toBe(true);
+    expect(isStepUpRoute('DELETE', '/admin/connections/:connectionId')).toBe(true);
     expect(isStepUpRoute('GET', '/admin/connections')).toBe(false);
   });
 

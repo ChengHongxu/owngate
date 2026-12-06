@@ -75,7 +75,7 @@ describe('ProbeScheduler', () => {
     });
     await scheduler.runOnce('a');
     expect(Object.keys(connection.capability_states)).toEqual(['send']);
-    expect(connection.capability_states.send?.status).toBe('needs_auth');
+    expect(connection.capability_states['send']?.status).toBe('needs_auth');
   });
 
   it('isolates failures: connection A throwing does not stop B from being written back', async () => {
@@ -273,6 +273,81 @@ describe('ProbeScheduler', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('cancels manual probes, discards late results and refuses work after stop', async () => {
+    let finish!: (value: { status: string }) => void;
+    let signal: AbortSignal | undefined;
+    const probe = vi.fn((_id, _capability, suppliedSignal) => {
+      signal = suppliedSignal;
+      return new Promise<{ status: string }>(resolve => { finish = resolve; });
+    });
+    const { scheduler, rawRun, audits } = setup([conn('a')], probe);
+    const pending = scheduler.runOnce('a');
+    const stopped = scheduler.stop();
+    expect(scheduler.stop()).toBe(stopped);
+    expect(signal?.aborted).toBe(true);
+    let drained = false;
+    void stopped.then(() => { drained = true; });
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    finish({ status: 'needs_auth' });
+    expect((await pending)[0]?.status).toBe('skipped');
+    await stopped;
+    scheduler.start();
+    expect((await scheduler.runOnce('a'))[0]?.status).toBe('skipped');
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(rawRun).not.toHaveBeenCalled();
+    expect(audits).toEqual([]);
+  });
+
+  it('drains a write already started and its asynchronous audit before stop resolves', async () => {
+    let finishWrite!: () => void;
+    let enteredWrite!: () => void;
+    const writing = new Promise<void>(resolve => { enteredWrite = resolve; });
+    let finishAudit!: () => void;
+    let enteredAudit!: () => void;
+    const auditing = new Promise<void>(resolve => { enteredAudit = resolve; });
+    const { scheduler, rawRun } = setup([conn('a')], async () => ({ status: 'needs_auth' }), {
+      audit: async () => { enteredAudit(); await new Promise<void>(resolve => { finishAudit = resolve; }); },
+    });
+    rawRun.mockImplementationOnce(async () => {
+      enteredWrite();
+      await new Promise<void>(resolve => { finishWrite = resolve; });
+      return { changes: 1, lastInsertRowid: 0 };
+    });
+    const pending = scheduler.runOnce('a');
+    await writing;
+    let drained = false;
+    const stopped = scheduler.stop().then(() => { drained = true; });
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    finishWrite();
+    await auditing;
+    expect(drained).toBe(false);
+    finishAudit();
+    await stopped;
+    await pending;
+    expect(drained).toBe(true);
+  });
+
+  it('drains a timer probe on abort and contains failed asynchronous audits', async () => {
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const { scheduler, rawRun } = setup([conn('a')], async (_id, _capability, signal) => {
+      entered();
+      await new Promise<void>((_resolve, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true }));
+      return { status: 'supported' };
+    });
+    scheduler.start();
+    await started;
+    await scheduler.stop();
+    expect(rawRun).not.toHaveBeenCalled();
+    const failing = setup([conn('b')], async () => { throw Error('offline'); }, {
+      audit: async () => { throw Error('audit unavailable'); },
+    });
+    expect((await failing.scheduler.runOnce())[0]?.reason).toBe('offline');
+    await failing.scheduler.stop();
   });
 
   it('rejects an interval setInterval cannot represent', () => {

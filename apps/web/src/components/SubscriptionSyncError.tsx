@@ -6,7 +6,7 @@ const recovery: Record<string, { reason: string; action: string }> = {
   LOGIN_REQUIRED: { reason: '来源登录已失效', action: '打开来源连接重新登录，再返回点击“重试同步”。' },
   AUTH_REQUIRED: { reason: '来源需要身份认证', action: '打开来源连接检查登录或凭据，再返回点击“重试同步”。' },
   RATE_LIMITED: { reason: '平台请求过于频繁', action: '请稍后重试；可在编辑订阅时增大同步间隔。' },
-  UPSTREAM_TIMEOUT: { reason: '来源响应超时', action: '请稍后重试；持续失败时检查来源网站是否可访问。' },
+  UPSTREAM_TIMEOUT: { reason: '来源响应超时', action: '请稍后重试；持续失败时检查来源平台是否可访问。' },
   CONNECTION_NOT_FOUND: { reason: '来源连接不存在', action: '请编辑订阅，移除该来源或选择其他连接。' },
 };
 export function SubscriptionSyncError({ code, connectionId }: { code: string; connectionId?: string | undefined }) {

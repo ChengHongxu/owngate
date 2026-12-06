@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { normalizeFeed, normalizeProfile } from '../src/social/normalize.js'
-import type { Platform } from '../src/social/types.js'
+import { normalizeFeed, normalizeProfile } from './social-sites.js'
+import type { Platform } from './social-sites.js'
 
 const fixture = (platform: Platform) => JSON.parse(readFileSync(new URL(`fixtures/social/${platform}.json`, import.meta.url), 'utf8'))
 

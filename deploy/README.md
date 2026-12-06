@@ -55,7 +55,7 @@ MCP 客户端配置服务的 `/mcp` 地址与客户端 Bearer 令牌，使用标
 | `browser` | 仅内部网，UID 1000；Chromium 沙箱与每连接 profile | browser/egress 控制密钥、浏览器 profile |
 | `egress` | 内部网 + 独立出网 | egress 控制密钥；验证每连接代理密码、域名白名单和短租约，拒绝内网/特殊 IP 与 DNS 重绑定 |
 
-SMTP、监控条件与计划在后台配置，整体加密存储。计划采用 UTC 五字段 cron，停机错过的周期不补跑。CLI/MCP 获得的任务 ID 只代表已提交，读取结果仍验证当前授权。
+CLI/MCP 获得的任务 ID 只代表已提交，读取结果仍验证当前授权。
 
 ## 访问方式
 
@@ -69,7 +69,7 @@ SMTP、监控条件与计划在后台配置，整体加密存储。计划采用 
 | 局域网 IP 试用 | `http://192.168.x.x:3000` | 不可用 | 显式设置 `BIND_HOST` 为局域网 IP；用密码 + TOTP，明文 HTTP 仅供可信网络临时试用 |
 | 正式域名 | `https://owngate.example.com` | 可用 | 同时把 `OWNGATE_RP_ID` 设为该域名 |
 
-Passkey 绑定在 RP ID 上，更换域名后需要重新注册。签发令牌、修改授权、远程登录、导入 cookie、监控与扩展安装要求最近一次二次验证。首次 MFA 设置需要再次验证密码；已注册 Passkey 后，敏感操作与凭据管理必须使用 Passkey，不能降级为密码加 TOTP。生产不会接受 `DEV_SKIP_AUTH` 绕过认证。
+Passkey 绑定在 RP ID 上，更换域名后需要重新注册。签发令牌、修改授权、远程登录、导入 cookie、安装插件要求最近一次二次验证。首次 MFA 设置需要再次验证密码；已注册 Passkey 后，敏感操作与凭据管理必须使用 Passkey，不能降级为密码加 TOTP。生产不会接受 `DEV_SKIP_AUTH` 绕过认证。
 
 ## 验证与维护
 

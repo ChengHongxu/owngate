@@ -3,27 +3,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DbClient } from '@owngate/db';
 import { Vault } from '@owngate/vault';
 import { ok } from '@owngate/core';
-import type { Capability, Client, Connection, InvokeServices } from '@owngate/core';
+import type { Client, Connection, InvokeServices } from '@owngate/core';
+import { loadManifest } from '@owngate/connector-runtime';
 import { registerRestRoutes } from '../src/routes/rest.js';
 import { TaskService } from '../src/tasks/service.js';
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
-async function fixture(options: { longRunning?: boolean; granted?: boolean; paused?: boolean; adminOnly?: boolean } = {}) {
+async function fixture(options: { longRunning?: boolean | null; granted?: boolean; paused?: boolean; hostApproved?: boolean } = {}) {
   const db = new DbClient(':memory:');
   const app = Fastify();
   const client: Client = { id: 'cli', label: 'Fixture', revoked: false, created_at: '2026-11-03' };
   const connection: Connection = { id: 'conn', connector_id: 'fixture', label: 'Fixture', config: {}, capability_states: {},
     paused: options.paused ?? false, created_at: '2026-11-03', updated_at: '2026-11-03' };
-  const capability: Capability = { id: 'echo.long', kind: 'query', effect: 'read', title: 'Echo', description: '', approval: 'never',
-    input: { type: 'object', required: ['message'], properties: { message: { type: 'string' } } }, output: { type: 'object' },
-    cache: null, long_running: options.longRunning ?? true, cancel: 'none', idempotency: 'none', verify: null,
-    transport: 'http', support: { status: 'supported' }, ...(options.adminOnly ? { roles: ['admin' as const] } : {}) };
+  const capability = loadManifest(JSON.stringify({ connector: 'fixture', version: '1.0.0', title: 'Fixture', access: 'official_api',
+    capabilities: [{ id: 'echo.long', kind: 'query', effect: 'read', title: 'Echo',
+      input: { type: 'object', required: ['message'], properties: { message: { type: 'string' } } },
+      request: { method: 'GET', path: '/echo' },
+      ...(options.longRunning === null ? {} : { long_running: options.longRunning ?? true }) }],
+  })).capabilities['echo.long']!;
   const dispatch = vi.fn(async () => ok({ message: 'once' }, { connection_id: connection.id, connection_label: connection.label,
     capability_id: capability.id, support: capability.support }));
   const lookup = vi.fn(() => capability);
-  const services: InvokeServices = { connections: { get: () => connection }, capabilities: { get: lookup },
+  const services: InvokeServices = { connections: { get: () => connection }, capabilities: { get: lookup, permits: () => options.hostApproved !== false },
     auth: { getClient: (hash) => hash === 'issued' ? client : undefined, getClientById: (id) => id === client.id ? client : undefined,
       getGrants: () => options.granted === false ? [] : [{ client_id: client.id, connection_id: connection.id, capabilities: ['*'] }] },
     cache: { get: () => undefined, set: () => {}, invalidate: () => {} }, audit: { append: () => {} }, dispatch: { dispatch } };
@@ -32,7 +35,7 @@ async function fixture(options: { longRunning?: boolean; granted?: boolean; paus
   const tasks = new TaskService({ db, vault, services, invokeOpts });
   const submit = vi.spyOn(tasks, 'submit');
   cleanup.push(async () => { await app.close(); await tasks.stop(); await db.close(); });
-  await registerRestRoutes(app, { services, invokeOpts, tasks });
+  await registerRestRoutes(app, { registry: { getExecutionBinding: () => undefined }, services, invokeOpts, tasks });
   const request = (prefer = 'respond-async', token = 'issued', input: unknown = { message: 'hello' }) => app.inject({ method: 'POST', url: '/api/invoke',
     headers: { authorization: `Bearer ${token}`, ...(prefer ? { prefer } : {}) },
     payload: { connection_id: connection.id, capability_id: capability.id, input } });
@@ -51,7 +54,7 @@ describe('REST Prefer async negotiation', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it.each([{ longRunning: false, prefer: 'respond-async' }, { longRunning: true, prefer: '' }])('retains synchronous invocation for %j', async ({ longRunning, prefer }) => {
+  it.each([{ longRunning: false, prefer: 'respond-async' }, { longRunning: null, prefer: 'respond-async' }, { longRunning: true, prefer: '' }])('retains synchronous invocation for %j', async ({ longRunning, prefer }) => {
     const { request, dispatch, submit } = await fixture({ longRunning });
     const response = await request(prefer);
     expect(response.statusCode).toBe(200);
@@ -71,7 +74,7 @@ describe('REST Prefer async negotiation', () => {
     const synchronous = await request('', 'issued', input);
     expect(synchronous.statusCode).toBe(200);
     expect(synchronous.json().outcome).toBe('success');
-    expect(dispatch).toHaveBeenCalledWith(connection, capability, input);
+    expect(dispatch).toHaveBeenCalledWith(connection, capability, input, expect.any(AbortSignal));
     dispatch.mockClear();
 
     const asynchronous = await request('respond-async', 'issued', input);
@@ -89,8 +92,41 @@ describe('REST Prefer async negotiation', () => {
         payload: { connection_id: connection.id, capability_id: capability.id } });
       expect(response.statusCode).toBe(prefer ? 202 : 200);
     }
-    expect(dispatch).toHaveBeenCalledWith(connection, capability, {});
+    expect(dispatch).toHaveBeenCalledWith(connection, capability, {}, expect.any(AbortSignal));
     expect(submit).toHaveBeenCalledWith({ connection_id: connection.id, capability_id: capability.id, input: {} }, { kind: 'client', client_id: 'cli' });
+  });
+
+  it.each(['always', 'policy'] as const)('returns HTTP 403 for synchronous %s approval requirements before dispatch', async (approval) => {
+    const { request, capability, dispatch, submit } = await fixture();
+    capability.approval = approval;
+    const response = await request('');
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ status: 'needs_approval', outcome: 'error', error: { code: 'APPROVAL_REQUIRED' } });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it.each(['always', 'policy'] as const)('rejects asynchronous %s approval requirements without creating work', async (approval) => {
+    const { request, capability, dispatch, db } = await fixture();
+    capability.approval = approval;
+    const response = await request();
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ status: 'needs_approval', outcome: 'error', error: { code: 'APPROVAL_REQUIRED' } });
+    expect(response.headers['preference-applied']).toBeUndefined();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(await db.rawQuery('SELECT id FROM tasks')).toEqual([]);
+    expect(await db.rawQuery('SELECT id FROM task_events')).toEqual([]);
+  });
+
+  it('rejects a host-unapproved asynchronous capability without creating work', async () => {
+    const { request, db, dispatch } = await fixture({ hostApproved: false });
+    const response = await request();
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ outcome: 'error', error: { code: 'CAPABILITY_DISABLED' } });
+    expect(response.headers['preference-applied']).toBeUndefined();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(await db.rawQuery('SELECT id FROM tasks')).toEqual([]);
+    expect(await db.rawQuery('SELECT id FROM task_events')).toEqual([]);
   });
 
   it('does not discover a capability for an unknown token', async () => {
@@ -112,7 +148,7 @@ describe('REST Prefer async negotiation', () => {
     expect(await db.rawQuery('SELECT id FROM tasks')).toEqual([]);
   });
 
-  it.each([{ paused: true, code: 'CAPABILITY_DISABLED' }, { adminOnly: true, code: 'PERMISSION_DENIED' }])('enforces current queue gates: %j', async ({ code, ...options }) => {
+  it.each([{ paused: true, code: 'CAPABILITY_DISABLED' }])('enforces current queue gates: %j', async ({ code, ...options }) => {
     const { request, db, dispatch } = await fixture(options);
     const response = await request();
     expect(response.json()).toMatchObject({ outcome: 'error', error: { code } });

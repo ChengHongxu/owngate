@@ -55,6 +55,78 @@ type PoolEntry = BrowserEntry & {
   idleGen: number
 }
 
+/**
+ * Init script injected into every remote browser context.
+ *
+ * Containerized Chromium runs inside Xvfb where OS-level Chrome bubbles (such as
+ * WebAuthn / Passkey prompts) are not visible over CDP Page.startScreencast and
+ * cannot be dismissed via page keyboard events. Reporting no local platform
+ * authenticator and immediately cancelling publicKey credential requests with
+ * the standard NotAllowedError matches clicking "Cancel" on the Chrome Passkey
+ * popup, allowing identity providers to fall back cleanly to password / OTP /
+ * phone-prompt flows instead of hanging forever.
+ */
+export function remoteBrowserInitScript(): void {
+  Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
+
+  const pkc = (globalThis as { PublicKeyCredential?: Record<string, unknown> }).PublicKeyCredential
+  if (pkc) {
+    try {
+      Object.defineProperty(pkc, 'isUserVerifyingPlatformAuthenticatorAvailable', {
+        configurable: true,
+        value: () => Promise.resolve(false),
+      })
+    } catch {
+      // ignore non-configurable host implementations
+    }
+    if ('isConditionalMediationAvailable' in pkc) {
+      try {
+        Object.defineProperty(pkc, 'isConditionalMediationAvailable', {
+          configurable: true,
+          value: () => Promise.resolve(false),
+        })
+      } catch {
+        // ignore non-configurable host implementations
+      }
+    }
+  }
+
+  const creds = (navigator as unknown as {
+    credentials?: {
+      get?: (options?: Record<string, unknown>) => Promise<unknown>
+      create?: (options?: Record<string, unknown>) => Promise<unknown>
+    }
+  }).credentials
+  if (creds) {
+    const cancelWebAuthn = () =>
+      Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError'))
+    if (typeof creds.get === 'function') {
+      const origGet = creds.get.bind(creds)
+      Object.defineProperty(creds, 'get', {
+        configurable: true,
+        value: (options?: Record<string, unknown>) => {
+          if (options && typeof options === 'object' && 'publicKey' in options && options['publicKey'] != null) {
+            return cancelWebAuthn()
+          }
+          return origGet(options)
+        },
+      })
+    }
+    if (typeof creds.create === 'function') {
+      const origCreate = creds.create.bind(creds)
+      Object.defineProperty(creds, 'create', {
+        configurable: true,
+        value: (options?: Record<string, unknown>) => {
+          if (options && typeof options === 'object' && 'publicKey' in options && options['publicKey'] != null) {
+            return cancelWebAuthn()
+          }
+          return origCreate(options)
+        },
+      })
+    }
+  }
+}
+
 export class BrowserPool {
   private entries = new Map<string, PoolEntry>()
   /**
@@ -317,6 +389,9 @@ export class BrowserPool {
         '--disable-blink-features=AutomationControlled',
         '--disable-gpu',
         '--disable-dev-shm-usage',
+        '--disable-notifications',
+        '--no-first-run',
+        '--no-default-browser-check',
         `--display=${display}`,
         // Use the user-namespace sandbox, not the setuid helper: the bundled
         // chrome_sandbox binary expects API version 0 while Playwright's
@@ -331,11 +406,10 @@ export class BrowserPool {
       viewport: { width: 1280, height: 800 },
     })
 
-    // Remove navigator.webdriver after context creation
+    // Configure remote browser context defaults (including auto-cancelling
+    // invisible OS-level WebAuthn/Passkey popups that cannot be seen in Xvfb).
     try {
-      await context.addInitScript(() => {
-        Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
-      })
+      await context.addInitScript(remoteBrowserInitScript)
     } catch (e) {
       await context.close().catch(() => undefined)
       throw e

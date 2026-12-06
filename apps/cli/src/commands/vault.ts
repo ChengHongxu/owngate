@@ -149,8 +149,7 @@ function objectColumn(value: unknown): Record<string, unknown> {
 async function resetStatements(db: DbClient, profiles: ProfilePlan): Promise<{ statements: RawStatement[]; detail: Record<string, unknown>; entryHash: string; resetId: string }> {
   const tables = new Set((await db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'") as Array<{ name: string }>).map((row) => row.name))
   const counts: Record<string, number> = {}
-  const removedTables = ['credentials', 'results_cache', 'totp_secrets', 'login_sessions', 'monitor_runtime', 'monitors',
-    'notification_channels', 'approvals', 'og_action_approvals',
+  const removedTables = ['credentials', 'results_cache', 'totp_secrets', 'login_sessions', 'approvals', 'og_action_approvals',
     'og_subscription_grants', 'og_subscription_delegations', 'og_feed_issuers', 'og_domain_cooldowns', 'og_feed_tokens', 'og_business_events', 'og_diagnostics', 'og_attempts', 'og_resource_locks', 'og_operations', 'og_resources']
   for (const table of [...removedTables, 'tasks', 'action_proposals', 'connections']) {
     const [row] = tables.has(table) ? await db.rawQuery(`SELECT COUNT(*) AS count FROM ${table}`) as Array<{ count: number }> : []
@@ -239,7 +238,7 @@ vaultCommand.command('reset')
   .description('Discard encrypted data and browser logins after losing the master key; stop both server and browser first')
   .requiredOption('--db <path>', 'Existing owngate SQLite database')
   .requiredOption('--profiles-dir <path>', 'Existing dedicated browser profiles directory, mounted explicitly for offline maintenance')
-  .requiredOption('--confirm', 'Confirm permanent loss of encrypted inputs, results, credentials, monitors, TOTP and browser logins')
+  .requiredOption('--confirm', 'Confirm permanent loss of encrypted inputs, results, credentials, TOTP and browser logins')
   .action(async (options: { db: string; profilesDir: string; confirm: boolean }) => {
     const dbPath = resolve(options.db)
     if (!existsSync(dbPath) || !statSync(dbPath).isFile()) throw new Error('--db must point to an existing SQLite database.')
@@ -284,7 +283,7 @@ vaultCommand.command('reset')
           throw new Error(`Database reset COMMITTED, but browser profile cleanup is incomplete. Isolation path: ${isolation.path} (it may already have been removed). Keep server and browser stopped. Remove any remaining isolation directory and newly recreated connection profiles from the managed directory before restarting; do not restore old profiles. Configure a new master key before restarting the server.`)
         }
         console.log(JSON.stringify({ status: 'vault_reset', ...detail, browser_profiles_cleared: true,
-          next_step: 'Configure a new master key before restarting. Sign in again; reconfigure TOTP, credentials, SMTP and monitors. Reauthenticate and verify each paused connection before resuming it. Admin passwords, Passkeys, client tokens and grants were retained; historical encrypted inputs and results were discarded.' }, null, 2))
+          next_step: 'Configure a new master key before restarting. Sign in again; reconfigure TOTP and credentials. Reauthenticate and verify each paused connection before resuming it. Admin passwords, Passkeys, client tokens and grants were retained; historical encrypted inputs and results were discarded.' }, null, 2))
       } finally { await lease.release() }
     } finally { await db.close() }
   })

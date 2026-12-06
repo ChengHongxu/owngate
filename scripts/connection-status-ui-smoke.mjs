@@ -30,7 +30,7 @@ const capabilities = [
   { id: 'account.profile', title: '账户资料', description: '读取账户资料。' },
   { id: 'model.list', title: '可用模型', description: '读取可见模型。' },
   { id: 'history.list', title: '个人用量记录', description: '读取用量记录。' },
-].map(entry => ({ ...entry, kind: 'query', effect: 'read', transport: 'http', support: { status: 'unverified' }, input: { type: 'object', properties: {} }, output: { type: 'object', properties: { value: { type: 'number', title: '合成读数' } } }, cache: null }));
+].map(entry => ({ ...entry, kind: 'query', effect: 'read', transport: 'http', support: { status: 'unverified' }, input: { type: 'object', properties: {}, additionalProperties: false }, output: { type: 'object', properties: { value: { type: 'number', title: '合成读数' } } }, cache: null }));
 function connection(id, label, status, health, connector_id = 'fixture-http') {
   return { id, label, connector_id, config: {}, scope: 'personal', tags: [], paused: false, health,
     capability_states: Object.fromEntries(capabilities.map(entry => [entry.id, { status }])), created_at: at, updated_at: at };
@@ -93,7 +93,7 @@ async function navigate(label, heading) {
   await page.getByRole('heading', { name: heading, exact: true }).waitFor();
 }
 async function openCapability(id) {
-  await card(id).getByRole('button', { name: /^(试一下|查看结果|查看详情)$/ }).click();
+  await card(id).getByRole('button', { name: /^(试一下|填参试查|查看结果|查看详情)$/ }).click();
   const dialog = page.getByRole('dialog', { name: capabilities.find(entry => entry.id === id).title, exact: true });
   await dialog.waitFor(); return dialog;
 }
@@ -101,9 +101,16 @@ async function closeCapability(id) {
   await page.getByRole('dialog', { name: capabilities.find(entry => entry.id === id).title, exact: true }).getByRole('button', { name: `关闭${capabilities.find(entry => entry.id === id).title}`, exact: true }).click();
 }
 async function submitCapability(id, expectedState, endpoint) {
-  const dialog = await openCapability(id), before = count('/admin/connections');
+  const before = count('/admin/connections');
+  const opener = card(id).getByRole('button', { name: /^(试一下|填参试查|查看结果|查看详情)$/ });
+  const label = (await opener.innerText()).trim();
   const response = page.waitForResponse(item => new URL(item.url()).pathname === endpoint && item.request().method() === 'POST');
-  await dialog.getByRole('button', { name: /^(试一下|验证并试查)$/ }).click();
+  await opener.click();
+  const dialog = page.getByRole('dialog', { name: capabilities.find(entry => entry.id === id).title, exact: true });
+  await dialog.waitFor();
+  if (label !== '试一下') {
+    await dialog.getByRole('button', { name: /^(试一下|验证并试查|重新查询)$/ }).click();
+  }
   assert.equal((await response).status(), 200);
   await card(id).locator('.capability-card-heading .status').filter({ hasText: expectedState }).waitFor();
   assert(count('/admin/connections') > before, 'a completed query must refresh persisted connection status');
@@ -136,6 +143,9 @@ try {
     else if (path === '/admin/connections' && method === 'GET') { if (heldRefresh) await heldRefresh.promise; response = { connections }; }
     else if (path === '/admin/connectors') response = { connectors };
     else if (path === '/admin/capabilities') response = { capabilities };
+    else if (path === '/admin/clients' && method === 'GET') response = { clients: [] };
+    else if (path === '/admin/plugins' && method === 'GET') response = { plugins: [] };
+    else if (path === '/admin/subscriptions' && method === 'GET') response = { subscriptions: [] };
     else if (path === '/admin/overview') response = { connections: connections.map(({ id, label, health }) => ({ id, label, health })), tasks: [], pending_proposals: 0, alerts: [], actions_enabled: false };
     else if (target && method === 'POST' && (path === '/admin/invoke' || path.endsWith('/verify'))) {
       const capabilityId = body?.capability_id ?? 'account.profile';
@@ -169,16 +179,14 @@ try {
   await check('implemented capabilities are pending verification without an adapter failure label', async () => {
     assert.equal(await card('model.list').locator('.status').innerText(), '待验证');
     assert.equal(await page.getByText('尚未适配', { exact: true }).count(), 0);
-    const dialog = await openCapability('model.list');
-    await dialog.getByRole('button', { name: '可用模型查询说明', exact: true }).click();
+    await card('model.list').getByRole('button', { name: '可用模型说明', exact: true }).click();
     await page.getByRole('tooltip').getByText('尚未在此连接上验证，试查后会更新状态。', { exact: true }).waitFor();
-    await dialog.getByRole('button', { name: '可用模型查询说明', exact: true }).click();
-    await closeCapability('model.list');
+    await card('model.list').getByRole('button', { name: '可用模型说明', exact: true }).click();
   });
   await check('verification results wait for refreshed persisted status rather than changing badges locally', async () => {
-    const dialog = await openCapability('model.list'); heldRefresh = deferred();
+    heldRefresh = deferred();
     const before = count('/admin/connections');
-    await dialog.getByRole('button', { name: '验证并试查', exact: true }).click();
+    const dialog = await openCapability('model.list');
     await dialog.getByRole('group', { name: '查询结果', exact: true }).waitFor();
     assert.equal(await card('model.list').locator('.capability-card-heading .status').innerText(), '待验证');
     heldRefresh.release(); heldRefresh = undefined;

@@ -1,18 +1,24 @@
 // The common execution gate for token clients and authenticated admin sessions.
 import { Ajv, type ValidateFunction } from 'ajv';
-import { createHash } from 'node:crypto';
-import type { Capability, Connection, Client, Grant, JSONSchema, SupportState, SupportStatus } from '../types/index.js';
+import { createHash, randomUUID } from 'node:crypto';
+import type { Capability, Connection, Client, Grant, JSONSchema, PolicyEvalContext, PolicyEvaluationResult, SupportState, SupportStatus } from '../types/index.js';
 import { err, ERROR_TEXT } from '../errors/index.js';
-import { fail } from '../envelope/index.js';
+import { fail, isResultEnvelope, sanitizeResultEnvelope } from '../envelope/index.js';
 import type { ResultEnvelope, ExecutionStep } from '../envelope/index.js';
 import type { ApiError, ErrorCode } from '../errors/index.js';
+
+import { schemaForValidation } from '../schema.js';
+import { ConnectionAdmission } from './admission.js';
+export { ConnectionAdmission } from './admission.js';
 
 type MaybePromise<T> = T | Promise<T>;
 
 export interface CapabilityRegistry {
-  get(connectorId: string, capabilityId: string): Capability | undefined;
+  get(connectorId: string, capabilityId: string, connection?: Connection): Capability | undefined;
   version?(connectorId: string): string | undefined;
-  list?(connectorId: string): Capability[];
+  /** Host authorization is independent of connection verification states. */
+  permits?(connectorId: string, capabilityId: string, connection?: Connection): boolean;
+  list?(connectorId: string, connection?: Connection): Capability[];
 }
 export interface ConnectionStore { get(connectionId: string): Connection | undefined }
 export interface AuthStore {
@@ -40,7 +46,7 @@ export interface AuditEntry {
   detail: unknown;
 }
 export interface Dispatcher {
-  dispatch(connection: Connection, capability: Capability, input: unknown): Promise<ResultEnvelope>;
+  dispatch(connection: Connection, capability: Capability, input: unknown, signal?: AbortSignal): Promise<ResultEnvelope>;
 }
 export interface InvokeServices {
   capabilities: CapabilityRegistry;
@@ -49,6 +55,16 @@ export interface InvokeServices {
   cache: CacheStore;
   audit: AuditStore;
   dispatch: Dispatcher;
+  admission?: ConnectionAdmission;
+}
+const admissions = new WeakMap<InvokeServices, ConnectionAdmission>();
+
+/** Maintenance and invocation must share the same connection admission gate. */
+export function connectionAdmission(services: InvokeServices): ConnectionAdmission {
+  if (services.admission) return services.admission;
+  let admission = admissions.get(services);
+  if (!admission) { admission = new ConnectionAdmission(); admissions.set(services, admission); }
+  return admission;
 }
 export interface InvokeRequest {
   token?: string;
@@ -56,6 +72,10 @@ export interface InvokeRequest {
   capability_id: string;
   input: unknown;
   no_cache?: boolean;
+  /** Stable request identity for capabilities declaring durable execution. */
+  request_key?: string;
+  /** Explicit context for capabilities declaring durable execution. */
+  resource_id?: string;
 }
 
 /** Only server code may provide this argument, after authenticating a session. */
@@ -69,6 +89,8 @@ export interface AdminCaller {
 export interface TrustedClientCaller {
   kind: 'client';
   client_id: string;
+  /** Server-authorized read-only verification; all client policy still applies. */
+  verify?: true;
 }
 export type InvokeCaller = AdminCaller | TrustedClientCaller;
 /** A server-owned observer; never accepted from request JSON. */
@@ -87,25 +109,36 @@ export interface InvocationResultContext {
 export interface InvokeOptions {
   hashToken: (token: string) => string;
   redactOutput: (data: unknown, capability: Capability, audience: 'admin' | 'client', client?: Client, grant?: Grant) => unknown;
+  /** Optional Output DLP Guard applied after schema field redaction (never weakens field redaction). */
+  applyOutputDlp?: (
+    data: unknown,
+    context: { connection_id: string; capability: Capability; audience: 'admin' | 'client'; client?: Client | undefined; grant?: Grant | undefined },
+  ) => unknown;
   /** Removes registered secret values and token patterns from errors and audit. */
   sanitize?: (value: unknown) => unknown;
+  /** Optional 4-tier Policy Engine hook. When omitted, legacy read-only gating applies. */
+  evaluatePolicy?: (
+    ctx: PolicyEvalContext,
+    options: { consumeBudget: boolean },
+  ) => MaybePromise<{ result: PolicyEvaluationResult; actionsPaused?: boolean }>;
   /** Local cancellation only. This never asserts that an upstream job stopped. */
   signal?: AbortSignal;
   /** Server-only synchronous sink for an encrypted durable result. Never expose it directly. */
   onAuthorizedResult?: (raw: ResultEnvelope) => void;
+  /** Server-only notification so a durable worker can defer without spending an attempt. */
+  onAdmissionUnavailable?: () => void;
   /** Best-effort administrator diagnostics. Exceptions in this sink are ignored. */
   onExecutionEvent?: (event: ExecutionEvent) => void;
   /** Best-effort state observation after validation and filtering, never for cache hits or rejected calls. */
   onInvocationResult?: (result: ResultEnvelope, context: InvocationResultContext) => MaybePromise<SupportState | undefined>;
 }
 
-const validator = new Ajv({ allErrors: true, strict: false, validateFormats: false });
 const compiledSchemas = new WeakMap<JSONSchema, ValidateFunction>();
 
 function validate(schema: JSONSchema, value: unknown): string | undefined {
   let check = compiledSchemas.get(schema);
   if (!check) {
-    check = validator.compile(schema);
+    check = new Ajv({ allErrors: true, strict: false, validateFormats: false }).compile(schemaForValidation(schema));
     compiledSchemas.set(schema, check);
   }
   if (check(value)) return undefined;
@@ -117,10 +150,6 @@ function validate(schema: JSONSchema, value: unknown): string | undefined {
 export function validateCapabilityInput(capability: Capability, input: unknown): ApiError | undefined {
   const message = validate(capability.input, input);
   return message ? err('INVALID_PARAMS', `Input does not match schema: ${message}`) : undefined;
-}
-
-export function isCapabilityRoleAllowed(connection: Connection, capability: Capability): boolean {
-  return capability.roles === undefined || capability.roles.includes(connection.config['role'] === 'admin' ? 'admin' : 'user');
 }
 
 /** Invalid expiration timestamps also fail closed. */
@@ -167,8 +196,14 @@ function cacheKey(connectionId: string, capabilityId: string, input: unknown, ve
 
 type DispatchResult = { envelope: ResultEnvelope; executed: true; sequence: number }
   | { envelope: ResultEnvelope; executed: false };
+interface PendingDispatch {
+  execution: Promise<DispatchResult>;
+  guards: Array<() => ApiError | undefined>;
+  denials: Map<() => ApiError | undefined, ApiError>;
+  join(guard: () => ApiError | undefined, signal?: AbortSignal): void;
+}
 interface SchedulingState {
-  pending: Map<string, Promise<DispatchResult>>;
+  pending: Map<string, PendingDispatch>;
   queues: Map<string, Promise<void>>;
   sequence: number;
 }
@@ -196,32 +231,79 @@ function dispatchOnce(
   input: unknown,
   key: string,
   guard: () => ApiError | undefined,
+  signal?: AbortSignal,
 ): Promise<DispatchResult> {
   const state = schedulingState(services);
+  const source = {
+    connection_id: connection.id, connection_label: connection.label, capability_id: capability.id,
+    support: connection.capability_states[capability.id] ?? capability.support,
+  };
+  const forCaller = async (pending: PendingDispatch): Promise<DispatchResult> => {
+    const result = await pending.execution;
+    const denied = pending.denials.get(guard) ?? (result.executed ? undefined : guard());
+    if (!denied) return result;
+    return { executed: false, envelope: fail(denied, {
+      ...source,
+      ...(result.executed && result.envelope.source.plugin ? { plugin: { ...result.envelope.source.plugin } } : {}),
+    }) };
+  };
   const existing = state.pending.get(key);
-  if (existing) return existing;
+  if (existing) {
+    existing.join(guard, signal);
+    return forCaller(existing);
+  }
+  const guards: Array<() => ApiError | undefined> = [];
+  const denials = new Map<() => ApiError | undefined, ApiError>();
+  const controller = new AbortController();
+  const subscriptions: Array<() => void> = [];
+  const join = (check: () => ApiError | undefined, callerSignal?: AbortSignal) => {
+    guards.push(check);
+    const cancelled = () => {
+      for (const current of guards) {
+        const denied = current();
+        if (denied) denials.set(current, denied);
+      }
+      if (denials.size === guards.length) {
+        // New callers must queue behind draining work rather than join its aborted execution.
+        if (state.pending.get(key)?.join === join) state.pending.delete(key);
+        controller.abort();
+      }
+    };
+    if (callerSignal?.aborted) cancelled();
+    else if (callerSignal) {
+      callerSignal.addEventListener('abort', cancelled, { once: true });
+      subscriptions.push(() => callerSignal.removeEventListener('abort', cancelled));
+    }
+  };
+  join(guard, signal);
   const before = state.queues.get(connection.id) ?? Promise.resolve();
   const execution = before.then(async (): Promise<DispatchResult> => {
-    const denied = guard();
-    const source = {
-      connection_id: connection.id, connection_label: connection.label, capability_id: capability.id,
-      support: connection.capability_states[capability.id] ?? capability.support,
-    };
-    if (denied) return { envelope: fail(denied, source), executed: false };
+    // Shared work remains eligible while at least one caller is still authorized.
+    for (const check of guards) {
+      const denied = check();
+      if (denied) denials.set(check, denied);
+    }
+    if (denials.size === guards.length) return { envelope: fail(denials.get(guard)!, source), executed: false };
     const sequence = reserveInvocationSequence(services);
     try {
-      return { envelope: await services.dispatch.dispatch(connection, capability, input), executed: true, sequence };
+      const result = await services.dispatch.dispatch(connection, capability, input, controller.signal);
+      const envelope = isResultEnvelope(result) ? result : fail(err('CONNECTOR_CRASHED', 'Connector returned an invalid result envelope'), source);
+      return { envelope, executed: true, sequence };
     } catch {
       return { envelope: fail(err('INTERNAL_ERROR', 'Capability execution failed'), source), executed: true, sequence };
     }
   });
   const tail = execution.then(() => {}, () => {});
-  state.pending.set(key, execution);
+  const pending = { execution, guards, denials, join };
+  if (!controller.signal.aborted) state.pending.set(key, pending);
   state.queues.set(connection.id, tail);
-  const clearFlight = () => { if (state.pending.get(key) === execution) state.pending.delete(key); };
+  const clearFlight = () => {
+    for (const unsubscribe of subscriptions) unsubscribe();
+    if (state.pending.get(key) === pending) state.pending.delete(key);
+  };
   void execution.then(clearFlight, clearFlight);
   void tail.then(() => { if (state.queues.get(connection.id) === tail) state.queues.delete(connection.id); });
-  return execution;
+  return forCaller(pending);
 }
 
 function redactedPaths(before: unknown, after: unknown, path = ''): string[] {
@@ -245,7 +327,16 @@ export function filterResultEnvelope(
   client?: Client,
   grant?: Grant,
 ): ResultEnvelope {
-  const data = raw.data === null ? null : opts.redactOutput(structuredClone(raw.data), capability, audience, client, grant);
+  let data = raw.data === null ? null : opts.redactOutput(structuredClone(raw.data), capability, audience, client, grant);
+  if (data !== null && opts.applyOutputDlp) {
+    data = opts.applyOutputDlp(data, {
+      connection_id: raw.source.connection_id,
+      capability,
+      audience,
+      ...(client ? { client } : {}),
+      ...(grant ? { grant } : {}),
+    });
+  }
   const fields = { ...raw.fields };
   for (const path of redactedPaths(raw.data, data)) {
     fields[path] = { ...fields[path], status: 'redacted', reason: '当前客户端不可见或字段包含秘密' };
@@ -254,7 +345,7 @@ export function filterResultEnvelope(
   // durable business results. Never forward a trace from an older result.
   const { execution: _execution, ...businessResult } = raw;
   const result = { ...businessResult, data, fields };
-  return (opts.sanitize?.(result) ?? result) as ResultEnvelope;
+  return sanitizeResultEnvelope(result, opts.sanitize);
 }
 
 /** Returns a result envelope for every expected authentication/execution failure. */
@@ -267,6 +358,9 @@ export async function invoke(
   let client: Client | undefined;
   let connection: Connection | undefined;
   let capability: Capability | undefined;
+  let releaseAdmission: (() => void) | undefined;
+  let connectorVersion: string | undefined;
+  let plugin: ResultEnvelope['source']['plugin'];
   const admin = caller?.kind === 'admin' && caller.user_id.length > 0;
   let phase: { id: string; label: string; started: number } | undefined;
   const emit = (event: ExecutionEvent) => {
@@ -304,10 +398,11 @@ export async function invoke(
       connection_id: req.connection_id,
       connection_label: connection?.label ?? req.connection_id,
       capability_id: req.capability_id,
+      ...(plugin ? { plugin } : {}),
       support: connection?.capability_states[req.capability_id] ?? capability?.support ?? { status: 'unsupported' },
     });
     begin('request.denied', '记录拒绝结果并返回');
-    await audit(`${req.capability_id}:denied`, { code: error.code });
+    await audit(`${req.capability_id}:denied`, { code: error.code, ...(plugin ? { plugin } : {}) });
     const result = sanitize(envelope);
     finish();
     return result;
@@ -326,7 +421,7 @@ export async function invoke(
   };
   const filter = (raw: ResultEnvelope): ResultEnvelope => {
     const { execution: _execution, ...businessResult } = raw;
-    opts.onAuthorizedResult?.(sanitize(structuredClone(businessResult)));
+    opts.onAuthorizedResult?.(sanitizeResultEnvelope(structuredClone(businessResult), opts.sanitize));
     const grant = client ? services.auth.getGrants(client.id).find((g) => g.connection_id === req.connection_id) : undefined;
     return filterResultEnvelope(businessResult, capability!, admin ? 'admin' : 'client', opts, client, grant);
   };
@@ -335,11 +430,12 @@ export async function invoke(
     if (authError) return authError;
     const latest = services.connections.get(req.connection_id);
     if (!latest) return err('CONNECTION_NOT_FOUND', 'Connection was removed during execution');
-    const currentCapability = services.capabilities.get(latest.connector_id, req.capability_id);
-    if (!currentCapability || !isCapabilityRoleAllowed(latest, currentCapability)) return err('PERMISSION_DENIED', 'Capability is not available for the current connection role');
+    const currentCapability = services.capabilities.get(latest.connector_id, req.capability_id, latest);
+    if (!currentCapability) return err('CAPABILITY_NOT_FOUND', 'Capability was removed during execution');
+    if (services.capabilities.permits?.(latest.connector_id, req.capability_id, latest) === false) return err('CAPABILITY_DISABLED', 'Capability is not approved by the host');
     if (latest.paused) return err('CAPABILITY_DISABLED', 'Connection is paused');
     if (opts.signal?.aborted) return err('CAPABILITY_DISABLED', 'Execution was cancelled locally; the upstream may still be running');
-    if (latest.updated_at !== revision) return err('GRANT_REVOKED', 'Connection settings changed during execution; retry with the current settings');
+    if (latest.updated_at !== revision || latest.connector_id !== connection?.connector_id || services.capabilities.version?.(latest.connector_id) !== connectorVersion) return err('GRANT_REVOKED', 'Connection or host authorization changed during execution; retry with the current settings');
     return undefined;
   };
 
@@ -352,19 +448,35 @@ export async function invoke(
       if (client.revoked) return await denied(err('CLIENT_REVOKED', 'This client has been revoked'));
       if (isClientExpired(client)) return await denied(err('UNAUTHENTICATED', 'Invalid or expired token'));
     }
+    releaseAdmission = connectionAdmission(services).enter(req.connection_id);
+    if (!releaseAdmission) {
+      opts.onAdmissionUnavailable?.();
+      return await denied(err('CAPABILITY_DISABLED', 'Connection maintenance is in progress'));
+    }
     connection = services.connections.get(req.connection_id);
     if (!connection) return await denied(err('CONNECTION_NOT_FOUND', 'Connection not found'));
-    capability = services.capabilities.get(connection.connector_id, req.capability_id);
+    capability = services.capabilities.get(connection.connector_id, req.capability_id, connection);
     if (!capability) return await denied(err('CAPABILITY_NOT_FOUND', 'Capability not found'));
     const authError = authorizationError();
     if (authError) return await denied(authError);
-    if (!isCapabilityRoleAllowed(connection, capability)) return await denied(err('PERMISSION_DENIED', 'Capability is not available for the current connection role'));
+    if (services.capabilities.permits?.(connection.connector_id, req.capability_id, connection) === false) {
+      const driftReason = connection.capability_states[req.capability_id]?.reason ?? capability.support.reason;
+      if (driftReason?.includes('TOOL_DRIFT_DETECTED')) {
+        return await denied(err('TOOL_DRIFT_DETECTED', driftReason));
+      }
+      return await denied(err('CAPABILITY_DISABLED', 'Capability is not approved by the host'));
+    }
     if (connection.paused) return await denied(err('CAPABILITY_DISABLED', 'Connection is paused'));
     if (opts.signal?.aborted) return await denied(err('CAPABILITY_DISABLED', 'Execution was cancelled locally'));
 
-    // This is unconditional, including verification by an admin session.
-    if (capability.kind === 'action' || capability.effect !== 'read') {
-      return await denied(err('CAPABILITY_DISABLED', 'Write operations are not enabled in this release'));
+    if (!opts.evaluatePolicy) {
+      // Legacy fallback when no Policy Engine is wired (e.g., unit tests).
+      if (capability.kind === 'action' || capability.effect !== 'read') {
+        return await denied(err('CAPABILITY_DISABLED', 'Write operations are not enabled in this release'));
+      }
+      if (capability.approval !== 'never') {
+        return await denied(err('APPROVAL_REQUIRED', 'This capability requires approval before execution'));
+      }
     }
     const override = connection.capability_states[req.capability_id];
     const state = override ?? capability.support;
@@ -373,9 +485,12 @@ export async function invoke(
       needs_plan: 'PLAN_INSUFFICIENT', needs_adapter: 'CAPABILITY_UNSUPPORTED',
       unsupported: 'CAPABILITY_UNSUPPORTED', disabled: 'CAPABILITY_DISABLED',
     };
-    const verification = admin && caller?.kind === 'admin' && caller.verify === true;
+    const verification = caller?.verify === true;
     const skipState = verification && (state.status === 'needs_auth' || state.status === 'needs_adapter' || state.status === 'needs_plan');
     if (codeMap[state.status] && !skipState) {
+      if (state.status === 'disabled' && state.reason?.includes('TOOL_DRIFT_DETECTED')) {
+        return await denied(err('TOOL_DRIFT_DETECTED', state.reason));
+      }
       return await denied(err(codeMap[state.status]!, state.reason ?? `Capability status: ${state.status}`));
     }
     begin('request.input', '校验查询参数');
@@ -384,27 +499,97 @@ export async function invoke(
     const inputSummary = summarizeAuditInput(req.input, capability.input);
     finish();
 
-    const useCache = !req.no_cache && !verification && capability.cache !== null;
+    const isMutation = capability.kind === 'action' || capability.effect !== 'read';
+    if (opts.evaluatePolicy) {
+      begin('request.policy', '执行策略引擎裁决');
+      const evaluated = await opts.evaluatePolicy({
+        actor_kind: admin ? 'admin' : 'client',
+        ...(client ? { client_id: client.id } : {}),
+        connection_id: connection.id,
+        capability_id: capability.id,
+        capability_kind: capability.kind,
+        effect: capability.effect,
+        approval: capability.approval,
+        input: req.input,
+      }, { consumeBudget: false });
+      const decision = evaluated.result;
+      if (decision.decision === 'deny') {
+        return await denied(err('POLICY_DENIED', decision.reason, {
+          details: { tier: decision.tier, ...(decision.matched_rule_id ? { matched_rule_id: decision.matched_rule_id } : {}) },
+        }));
+      }
+      if (isMutation && evaluated.actionsPaused) {
+        return await denied(err('CAPABILITY_DISABLED', '全部写操作已停止，请先在后台二次验证恢复'));
+      }
+      if (decision.decision === 'require_approval') {
+        return await denied(err('APPROVAL_REQUIRED', decision.reason, {
+          details: {
+            tier: decision.tier,
+            ...(decision.escalated_from !== undefined ? { escalated_from: decision.escalated_from } : {}),
+            ...(decision.matched_rule_id ? { matched_rule_id: decision.matched_rule_id } : {}),
+          },
+        }));
+      }
+      if (decision.decision === 'allow_with_budget') {
+        const consumed = await opts.evaluatePolicy({
+          actor_kind: admin ? 'admin' : 'client',
+          ...(client ? { client_id: client.id } : {}),
+          connection_id: connection.id,
+          capability_id: capability.id,
+          capability_kind: capability.kind,
+          effect: capability.effect,
+          approval: capability.approval,
+          input: req.input,
+        }, { consumeBudget: true });
+        if (consumed.result.decision === 'deny') {
+          return await denied(err('POLICY_DENIED', consumed.result.reason));
+        }
+        if (consumed.result.decision === 'require_approval') {
+          return await denied(err('APPROVAL_REQUIRED', consumed.result.reason, {
+            details: { tier: consumed.result.tier, ...(consumed.result.escalated_from !== undefined ? { escalated_from: consumed.result.escalated_from } : {}) },
+          }));
+        }
+      } else if (isMutation) {
+        return await denied(err('APPROVAL_REQUIRED', '非只读操作需要策略放行或人工审批'));
+      }
+      finish();
+    }
+
+    const useCache = !isMutation && !req.no_cache && !verification && capability.cache !== null;
     const revision = connection.updated_at;
-    const key = cacheKey(req.connection_id, req.capability_id, req.input, services.capabilities.version?.(connection.connector_id), revision);
+    connectorVersion = services.capabilities.version?.(connection.connector_id);
+    const key = isMutation
+      ? `write:${connection.id}:${capability.id}:${randomUUID()}`
+      : cacheKey(req.connection_id, req.capability_id, req.input, connectorVersion, revision);
     if (useCache) {
       begin('request.cache', '检查查询缓存');
       const cached = await services.cache.get(key);
-      if (cached && new Date(cached.expires_at) > new Date()) {
+      let cachedEnvelope: ResultEnvelope | undefined;
+      try {
+        if (cached && isResultEnvelope(cached.envelope) && cached.envelope.outcome !== 'error'
+            && cached.envelope.source.connection_id === connection.id && cached.envelope.source.capability_id === capability.id
+            && new Date(cached.expires_at) > new Date()) {
+          const snapshot = { ...structuredClone(cached.envelope), cache: {
+            hit: true, cached_at: cached.cached_at, expires_at: cached.expires_at, ttl: cached.ttl,
+          } };
+          if (isResultEnvelope(snapshot) && (snapshot.data === null || validate(capability.output, snapshot.data) === undefined))
+            cachedEnvelope = snapshot;
+        }
+      } catch { /* Unusable cache entries must not prevent an authorized read. */ }
+      if (cachedEnvelope) {
+        plugin = cachedEnvelope.source.plugin ? { ...cachedEnvelope.source.plugin } : undefined;
         finish('success', '使用尚未过期的缓存，未执行站点查询');
         begin('request.result', '检查当前权限并返回结果');
         const currentAuthError = authorizationError();
         if (currentAuthError) return await denied(currentAuthError);
-        await audit(`${req.capability_id}:cache_hit`, { input_summary: inputSummary });
+        await audit(`${req.capability_id}:cache_hit`, { input_summary: inputSummary, ...(cachedEnvelope.source.plugin ? { plugin: cachedEnvelope.source.plugin } : {}) });
         const changed = contextError(revision);
         if (changed) return await denied(changed);
         const currentConnection = services.connections.get(req.connection_id)!;
-        const currentCapability = services.capabilities.get(currentConnection.connector_id, req.capability_id)!;
-        const result = filter({ ...cached.envelope, source: { ...cached.envelope.source,
+        const currentCapability = services.capabilities.get(currentConnection.connector_id, req.capability_id, currentConnection)!;
+        const result = filter({ ...cachedEnvelope, source: { ...cachedEnvelope.source,
           support: structuredClone(currentConnection.capability_states[req.capability_id] ?? currentCapability.support),
-        }, queried_at: new Date().toISOString(), cache: {
-          hit: true, cached_at: cached.cached_at, expires_at: cached.expires_at, ttl: cached.ttl,
-        } });
+        }, queried_at: new Date().toISOString() });
         finish();
         return result;
       }
@@ -415,9 +600,14 @@ export async function invoke(
     let sequence: number | undefined;
     begin('request.execute', '排队并执行查询');
     try {
-      const dispatched = await dispatchOnce(services, connection, capability, req.input, `${verification ? 'verify:' : ''}${key}`, () => contextError(revision));
+      const dispatched = await dispatchOnce(services, connection, capability, req.input, `${verification ? 'verify:' : ''}${key}`, () => contextError(revision), opts.signal);
+      if (!dispatched.executed) {
+        plugin = dispatched.envelope.source.plugin ? { ...dispatched.envelope.source.plugin } : undefined;
+        return await denied(dispatched.envelope.error!);
+      }
       const { execution: _execution, ...businessResult } = dispatched.envelope;
       envelope = businessResult;
+      plugin = envelope.source.plugin ? { ...envelope.source.plugin } : undefined;
       if (dispatched.executed) sequence = dispatched.sequence;
     } catch {
       envelope = fail(err('INTERNAL_ERROR', 'Capability execution failed'), {
@@ -448,12 +638,12 @@ export async function invoke(
       // Store the unfiltered result; every reader applies its current policy.
       await services.cache.set(key, structuredClone(envelope), capability.cache!.ttl);
     }
-    await audit(`${req.capability_id}:${envelope.outcome}`, { input_summary: inputSummary, outcome: envelope.outcome });
+    await audit(`${req.capability_id}:${envelope.outcome}`, { input_summary: inputSummary, outcome: envelope.outcome, ...(envelope.source.plugin ? { plugin: envelope.source.plugin } : {}) });
     // Storage and audit are asynchronous too: revocation must still win when
     // it happens during those writes, immediately before returning data.
     const finalAuthError = authorizationError();
     if (finalAuthError) return await denied(finalAuthError);
-    if (envelope.outcome !== 'error') {
+    if (envelope.outcome !== 'error' || opts.signal?.aborted) {
       const changed = contextError(revision);
       if (changed) return await denied(changed);
     }
@@ -467,7 +657,7 @@ export async function invoke(
       // authorization change during its asynchronous write must still win.
       const observedAuthError = authorizationError();
       if (observedAuthError) return await denied(observedAuthError);
-      if (result.outcome !== 'error') {
+      if (result.outcome !== 'error' || opts.signal?.aborted) {
         const changed = contextError(revision);
         if (changed) return await denied(changed);
       }
@@ -487,6 +677,9 @@ export async function invoke(
     return sanitize(fail(err('INTERNAL_ERROR', 'Capability execution could not be completed'), {
       connection_id: req.connection_id, connection_label: connection?.label ?? req.connection_id,
       capability_id: req.capability_id, support: capability?.support ?? { status: 'unsupported' },
+      ...(plugin ? { plugin } : {}),
     }));
+  } finally {
+    releaseAdmission?.();
   }
 }

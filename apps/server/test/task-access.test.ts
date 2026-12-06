@@ -44,7 +44,7 @@ async function fixture(options: { revoked?: boolean; owner?: string; grants?: st
   await tasks.list({ kind: 'admin', user_id: 'admin' });
   revoked = options.revoked ?? false;
   const getTask = vi.spyOn(db, 'rawQuery');
-  await registerTaskRoutes(app, { tasks, services, invokeOpts });
+  await registerTaskRoutes(app, { registry: { getExecutionBinding: () => undefined }, tasks, services, invokeOpts });
   return { app, db, tasks, getTask, services, revoke: () => { revoked = true; } };
 }
 

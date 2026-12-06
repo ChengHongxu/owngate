@@ -73,7 +73,9 @@ function showCapability(connection: GrantedConnection, selector: string | undefi
   console.log(`类型：${capability.kind} · 影响：${capability.effect} · 状态：${capability.support?.status ?? 'unknown'}${capability.support?.reason ? ` — ${capability.support.reason}` : ''}`)
   const properties = object(capability.input['properties'])
   const required = new Set(Array.isArray(capability.input['required']) ? capability.input['required'] : [])
-  if (Object.keys(properties).length === 0) console.log('\n无需输入参数。')
+  const fieldInput = capability.input['type'] === 'object' && Object.keys(properties).length > 0
+    && !['$ref', 'allOf', 'anyOf', 'oneOf', 'if', 'not', 'enum', 'const'].some(key => Object.hasOwn(capability.input, key))
+  if (!fieldInput) console.log(`\n输入 Schema：\n${JSON.stringify(capability.input, null, 2)}`)
   else {
     const available = Math.max(74, (process.stdout.columns || 100) - 6)
     const choicesWidth = Math.floor((available - 36) * 0.55)
@@ -91,12 +93,17 @@ function showCapability(connection: GrantedConnection, selector: string | undefi
     }
     console.log(`\n${table.toString()}`)
   }
-  const example = ['owngate', capability.execution?.mode === 'durable' ? 'call' : capability.kind === 'action' ? 'action propose' : 'query', ...(selector ? [shellQuote(selector)] : capability.execution?.mode === 'durable' ? [shellQuote(`id:${connection.id}`)] : []), shellQuote(capability.id)]
+  if (capability.subscribable) {
+    console.log(`订阅：支持 (${capability.subscribable.format}${capability.subscribable.min_interval_seconds ? `，最小间隔 ${capability.subscribable.min_interval_seconds}s` : ''})`)
+  }
+  console.log(`\n输出 Schema：\n${JSON.stringify(capability.output, null, 2)}`)
+  const example = ['owngate', capability.execution?.mode === 'durable' ? 'run' : capability.kind === 'action' ? 'action propose' : 'query', ...(selector ? [shellQuote(selector)] : capability.execution?.mode === 'durable' ? [shellQuote(`id:${connection.id}`)] : []), shellQuote(capability.id)]
   if (capability.kind === 'action' && !selector && capability.execution?.mode !== 'durable') example.splice(2, 0, shellQuote(`id:${connection.id}`))
   const input = Object.fromEntries([...required].filter((name): name is string => typeof name === 'string').map((name) => [name, exampleValue(object(properties[name]))]))
-  if (capability.execution?.mode === 'durable' && capability.effect !== 'read') example.push('--key', 'request-001')
-  if (Object.keys(input).length > 0) example.push('--input', shellQuote(JSON.stringify(input)))
-  console.log(`\n示例：${example.join(' ')}`)
+  if (capability.execution?.mode === 'durable' && capability.effect !== 'read') example.push('--request-key', 'request-001')
+  if (!fieldInput) example.push('--input', shellQuote('<JSON>'))
+  else if (Object.keys(input).length > 0) example.push('--input', shellQuote(JSON.stringify(input)))
+  console.log(`\n${fieldInput ? '示例' : '调用模板（将 <JSON> 替换为符合输入 Schema 的 JSON）'}：${example.join(' ')}`)
 }
 
 export function createCapCommand(): Command {

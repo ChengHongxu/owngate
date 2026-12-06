@@ -15,17 +15,34 @@ import { ApiError, createRequester, createStepUpGate } from './http'
 import type { StepUpReason } from './http'
 import type { CookieItem } from './cookies'
 import type { ScreenStatus } from './screen'
-import type { ConnectionHealth, SupportState } from '@owngate/core'
+import type { AuthFlow, ConnectionHealth, ConnectionPresence, DeviceInfo, McpToolPinSnapshot, PairingTicket, PresenceMode, RiskTier, SupportState } from '@owngate/core'
 
 export { ApiError } from './http'
+
+export type ConnectionAccountIdentity =
+  | string
+  | {
+      label?: string
+      name?: string
+      nickname?: string
+      username?: string
+      handle?: string
+      email?: string
+      uid?: string | number
+      id?: string | number
+    }
 
 export interface Connection {
   id: string
   connector_id: string
+  connector_title?: string
   label: string
   config: Record<string, unknown>
   capability_states: Record<string, SupportState>
   health: ConnectionHealth
+  last_probed_at?: string | null
+  account?: ConnectionAccountIdentity | null
+  whoami?: ConnectionAccountIdentity | null
   created_at: string
   updated_at: string
   paused?: boolean
@@ -49,18 +66,19 @@ export interface ResultPresentation {
 }
 
 export interface Capability {
-  execution?: { mode: 'durable'; domain: 'query' | 'sync' | 'conversation' }
+  execution?: NonNullable<import('@owngate/core').Capability['execution']>
   id: string
   kind: 'query' | 'action'
   title: string
   description: string
   effect: string
   cache: { ttl: number } | null
-  transport: 'http' | 'browser'
+  transport: string
   support: SupportState
   input: Record<string, unknown>
   output: Record<string, unknown>
   presentation?: ResultPresentation
+  subscribable?: { format: 'feed-item/v1'; min_interval_seconds?: number }
 }
 
 export interface Connector {
@@ -69,9 +87,14 @@ export interface Connector {
   transport: string
   has_auth: boolean
   has_login?: boolean
-  views?: import('@owngate/core').ComparisonView[]
   config?: Record<string, unknown>
   auth?: { type: string; fields?: Record<string, unknown> }
+  authFlow?: AuthFlow
+  presenceMode?: PresenceMode
+  authDeclaration?: { kind: 'none' | 'bearer' | 'managed_session' | 'protocol'; recovery: 'none' | 'manual'; refresh: 'none' | 'runtime' }
+  resources?: Array<{ type: string; identity: string; pagination: 'none' | 'cursor' | 'offset' }>
+  configSchema?: Record<string, unknown>
+  extensions?: Record<string, { version: number; data: unknown }>
 }
 
 export interface VerificationResult {
@@ -98,7 +121,7 @@ export interface Grant {
 export interface Envelope {
   outcome: 'success' | 'error' | 'partial'
   data: unknown
-  error: { code: string; message: string; retryable?: boolean; details?: Record<string, unknown> } | null
+  error: { code: string; message: string; retryable?: boolean; details?: unknown } | null
   fields: Record<string, unknown>
   source: { connection_id: string; connection_label: string; capability_id: string }
   data_time: string
@@ -161,6 +184,53 @@ export interface CookieImportResult {
   cookies: { name: string; domain: string }[]
 }
 
+export interface McpDiscoveredToolView {
+  name: string
+  title?: string
+  description?: string
+  inputSchema: Record<string, unknown>
+  annotations?: Record<string, unknown>
+  definition_digest: string
+}
+
+export interface McpConnectionToolsState {
+  connection_id: string
+  upstream_fingerprint: string | null
+  discovered: McpDiscoveredToolView[]
+  snapshot: McpToolPinSnapshot | null
+  drifted_tools?: string[]
+}
+
+export interface McpToolPinInput {
+  tool_name: string
+  expected_digest: string
+  enabled: boolean
+  kind: 'query' | 'action'
+  effect: 'read' | 'write' | 'destructive' | 'external_send' | 'financial'
+  risk_tier: RiskTier
+  sanitized_description?: string
+}
+
+export interface IssuedPairingTicket extends PairingTicket {
+  server_fingerprint: string
+  ttl_seconds: number
+  server_url: string
+}
+
+export interface PairedDeviceView {
+  device_id: string
+  connection_id: string
+  key_fingerprint: string
+  cert_fingerprint: string
+  label: string | null
+  device: DeviceInfo | null
+  revoked: boolean
+  paired_at: string
+  revoked_at: string | null
+  last_seen_at: string | null
+  online: boolean
+}
+
 export interface ProbeResult {
   connectionId: string
   status: string
@@ -213,8 +283,8 @@ export const api = {
     call<{ ok: boolean }>(`/admin/connections/${enc(id)}`, { method: 'DELETE' }),
   updateConnection: (id: string, input: { config: Record<string, unknown>; label?: string }) =>
     call<Connection>(`/admin/connections/${enc(id)}`, { method: 'PATCH', body: input }),
-  verifyConnection: (id: string, selection?: { capability_id: string; input: unknown }) =>
-    call<VerificationResult>(`/admin/connections/${enc(id)}/verify`, { method: 'POST', ...(selection ? { body: selection } : {}) }),
+  verifyConnection: (id: string, selection?: { capability_id: string; input: unknown }, clientId?: string) =>
+    call<VerificationResult>(`/admin/connections/${enc(id)}/verify${clientId ? `?${new URLSearchParams({ client_id: clientId })}` : ''}`, { method: 'POST', ...(selection ? { body: selection } : {}) }),
 
   // ── connectors ──
   listConnectors: () =>
@@ -260,6 +330,31 @@ export const api = {
     call<ProbeResult>(`/admin/probe/${enc(connectionId)}`, { method: 'POST' }),
   probeStatus: () =>
     call<{ lastRunAt: string | null; lastResults: ProbeResult[] }>('/admin/probe/status'),
+
+  // ── MCP Tool Pinning (contract-driven for runtime: 'mcp' connections) ──
+  getMcpTools: (connectionId: string) =>
+    call<McpConnectionToolsState>(`/admin/connections/${enc(connectionId)}/mcp/tools`),
+  discoverMcpTools: (connectionId: string) =>
+    call<McpConnectionToolsState>(`/admin/connections/${enc(connectionId)}/mcp/discover`, { method: 'POST', body: {} }),
+  pinMcpTools: (connectionId: string, tools: McpToolPinInput[]) =>
+    call<{ snapshot: McpToolPinSnapshot; capabilities: Capability[] }>(`/admin/connections/${enc(connectionId)}/mcp/pin`, {
+      method: 'POST',
+      body: { tools },
+    }),
+
+  // ── Device Pairing & Tunnel Presence (contract-driven for authFlow.kind === 'device_pairing') ──
+  issueDevicePairing: (connectionId: string, body?: { ttl_seconds?: number; server_origin?: string }) =>
+    call<IssuedPairingTicket>(`/admin/connections/${enc(connectionId)}/pairing`, {
+      method: 'POST',
+      body: body ?? {},
+    }),
+  listConnectionDevices: (connectionId: string) =>
+    call<{ devices: PairedDeviceView[]; presence: ConnectionPresence }>(`/admin/connections/${enc(connectionId)}/devices`),
+  revokeConnectionDevice: (connectionId: string, deviceId: string) =>
+    call<{ ok: true; disconnected: boolean }>(`/admin/connections/${enc(connectionId)}/devices/${enc(deviceId)}/revoke`, {
+      method: 'POST',
+      body: {},
+    }),
 
   // ── health ──
   health: () => call<{ ok: boolean; time: string }>('/health'),

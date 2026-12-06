@@ -42,7 +42,7 @@ const connector = {
   auth: { type: 'bearer', fields: { api_key: { type: 'string', secret: true, label: '访问令牌', required: true } } },
 };
 const capabilities = [
-  { id: 'account.profile', title: '账户资料', description: '读取登录账号资料。', kind: 'query', effect: 'read', transport: 'browser', support: { status: 'supported' }, input: {}, output: {}, cache: null },
+  { id: 'account.profile', title: '账户资料', description: '读取登录账号资料。', kind: 'query', effect: 'read', transport: 'browser', support: { status: 'supported' }, input: { type: 'object', properties: {}, additionalProperties: false }, output: {}, cache: null },
   { id: 'history.list', title: '观看历史', description: '读取历史列表。', kind: 'query', effect: 'read', transport: 'browser', support: { status: 'unverified' },
     input: { type: 'object', properties: { limit: { type: 'integer', title: '条目数', default: 3, minimum: 1, maximum: 100 } } }, output: {}, cache: null },
   { id: 'search.list', title: '检索内容', description: '带两个普通参数的合成查询。', kind: 'query', effect: 'read', transport: 'http', support: { status: 'supported' },
@@ -129,18 +129,18 @@ const card = id => page.locator(`.capability-card[data-capability-id="${id}"]`);
 const profile = () => card('account.profile');
 const history = () => card('history.list');
 const panel = id => page.getByRole('dialog', { name: capabilities.find(capability => capability.id === id).title, exact: true });
-async function openCapability(id) {
+async function openCapability(id, { expectAutoRun = false } = {}) {
   const count = queryCount();
   await card(id).locator('.capability-open').click();
   await panel(id).waitFor();
-  assert.equal(queryCount(), count, 'opening a capability must not run or retry its query');
+  if (!expectAutoRun) assert.equal(queryCount(), count, 'opening a capability with inputs or existing state must not run or retry its query');
   return panel(id);
 }
 async function closeCapability(id) {
   await panel(id).getByRole('button', { name: `关闭${capabilities.find(capability => capability.id === id).title}`, exact: true }).click();
   await panel(id).waitFor({ state: 'hidden' }).catch(error => { throw new Error(`${id} dismissal via close button: ${error.message}`); });
 }
-async function runCapability(id) { await panel(id).getByRole('button', { name: /^(?:试一下|验证并试查)$/ }).click(); }
+async function runCapability(id) { await panel(id).getByRole('button', { name: /^(?:试一下|验证并试查|重新查询)$/ }).click(); }
 const queryCount = () => requests.filter(request => request.path === '/admin/invoke' || request.path.endsWith('/verify')).length;
 const taskCount = () => requests.filter(request => request.path === '/admin/tasks' && request.method === 'POST').length;
 async function geometry() {
@@ -183,7 +183,7 @@ try {
     if (!/^\/(?:admin|auth|api|ws)(?:\/|$)/.test(url.pathname)) return route.continue();
     const method = request.method(), path = url.pathname;
     const body = request.postData() ? request.postDataJSON() : undefined;
-    requests.push({ method, path, capability: body?.capability_id, ...(body ? { body } : {}) });
+    requests.push({ method, path, clientId: url.searchParams.get('client_id'), capability: body?.capability_id, ...(body ? { body } : {}) });
     const targetId = /^\/admin\/connections\/([^/]+)/.exec(path)?.[1] ?? body?.connection_id ?? connection.id;
     const target = connections.find(entry => entry.id === targetId);
     let result, status = 200, activePlan;
@@ -198,9 +198,11 @@ try {
         } else result = { connections };
       }
       else if (path === '/admin/connectors' && method === 'GET') result = { connectors: [connector] };
+      else if (path === '/admin/domains/connectors' && method === 'GET') result = { connectors: [] };
       else if (path === '/admin/capabilities' && method === 'GET') result = { capabilities };
       else if (path === '/admin/clients' && method === 'GET') result = { clients: [client] };
       else if (path === '/admin/grants' && method === 'GET') result = { grants: [] };
+      else if (path === '/admin/subscriptions' && method === 'GET') result = { subscriptions: [] };
       else if (target && path.endsWith('/credentials') && method === 'GET') result = { fields: [{ key: 'api_key', updated_at: at }] };
       else if (path === '/admin/tasks' && method === 'POST') result = { task_id: `fixture-task-${taskCount()}`, status: 'pending' };
       else if (target && method === 'POST' && (path === '/admin/invoke' || path.endsWith('/verify'))) {
@@ -271,19 +273,19 @@ try {
 
         const beforeOpen = queryCount(), beforeTasks = taskCount();
         await openCapability('notes.list');
-        const draft = '{\n  "category": "仅本地草稿"\n}';
-        await panel('notes.list').getByLabel('筛选 JSON', { exact: true }).fill(draft);
+        const draft = '{\n  "filter": { "category": "仅本地草稿" }\n}';
+        await panel('notes.list').getByLabel('输入（JSON）', { exact: true }).fill(draft);
         await unchanged(`${name}-textarea-draft-open`, baseline);
         await closeCapability('notes.list');
         await unchanged(`${name}-textarea-draft-closed`, baseline);
         assert(await card('notes.list').locator('.capability-open').evaluate(element => element === document.activeElement), 'closing restores the capability opener');
         await openCapability('notes.list');
-        assert.equal(await panel('notes.list').getByLabel('筛选 JSON', { exact: true }).inputValue(), draft);
+        assert.equal(await panel('notes.list').getByLabel('输入（JSON）', { exact: true }).inputValue(), draft);
         assert.equal(queryCount(), beforeOpen); assert.equal(taskCount(), beforeTasks);
         await closeCapability('notes.list');
 
         const pending = plan('account.profile', { hold: true, nickname: `稳定结果-${name}` });
-        await openCapability('account.profile'); await runCapability('account.profile'); await fixtureEvent(pending.arrived, 'geometry profile request arrives');
+        await openCapability('account.profile', { expectAutoRun: true }); await fixtureEvent(pending.arrived, 'geometry profile request arrives');
         await unchanged(`${name}-pending-open`, baseline);
         await closeCapability('account.profile');
         await unchanged(`${name}-pending-closed`, baseline);
@@ -367,7 +369,7 @@ try {
   });
 
   await check('capability workspaces own their result and capture failure identifies the actual observed node', async () => {
-    await openCapability('account.profile'); await runCapability('account.profile');
+    await openCapability('account.profile', { expectAutoRun: true });
     await panel('account.profile').getByRole('group', { name: '查询结果' }).waitFor();
     assert.equal(await panel('account.profile').getByText('示例账号', { exact: true }).count(), 1);
     assert.equal(await panel('account.profile').locator('.execution-trace').evaluate(element => element.open), false);
@@ -426,17 +428,17 @@ try {
     assert.equal(await page.getByRole('form', { name: '编辑连接配置' }).count(), 0);
     assert.equal(await page.locator('.capability-result').count(), 0);
     const count = queryCount();
-    for (const id of ['account.profile', 'history.list']) {
-      await openCapability(id);
-      assert.equal(await panel(id).locator('.capability-result').count(), 0, 'saved configuration must clear stored capability results, including closed workspaces');
-      await closeCapability(id);
-    }
+    assert.equal((await card('account.profile').locator('.capability-open').innerText()).trim(), '试一下', 'saved configuration must clear stored capability results on parameterless cards');
+    assert.equal((await card('account.profile').locator('.capability-query-summary').innerText()).trim(), '无需参数');
+    await openCapability('history.list');
+    assert.equal(await panel('history.list').locator('.capability-result').count(), 0, 'saved configuration must clear stored capability results, including closed workspaces');
+    await closeCapability('history.list');
     assert.equal(queryCount(), count);
   });
 
   await check('late query responses cannot restore results invalidated by a configuration change', async () => {
     const pending = plan('account.profile', { hold: true, nickname: '过期结果不可见' });
-    await openCapability('account.profile'); await runCapability('account.profile'); await fixtureEvent(pending.arrived, 'stale profile request arrives'); await closeCapability('account.profile');
+    await openCapability('account.profile', { expectAutoRun: true }); await fixtureEvent(pending.arrived, 'stale profile request arrives'); await closeCapability('account.profile');
     await page.getByRole('button', { name: '编辑连接配置', exact: true }).click();
     await page.getByLabel('名称', { exact: true }).fill('已更新配置');
     await page.getByRole('button', { name: '保存配置', exact: true }).click();
@@ -444,10 +446,8 @@ try {
     pending.released.resolve(); await fixtureEvent(pending.finished, 'stale profile response finishes'); await nextPaint();
     assert.equal(await page.getByText('过期结果不可见', { exact: true }).count(), 0);
     assert.equal(await page.locator('.capability-result').count(), 0);
-    await openCapability('account.profile');
-    assert.equal(await panel('account.profile').locator('.capability-result').count(), 0);
-    assert(await panel('account.profile').getByRole('button', { name: '试一下', exact: true }).isEnabled());
-    await closeCapability('account.profile');
+    assert.equal((await card('account.profile').locator('.capability-open').innerText()).trim(), '试一下');
+    assert.equal((await card('account.profile').locator('.capability-query-summary').innerText()).trim(), '无需参数');
   });
 
   await check('scope and tags return to a compact summary after explicit save', async () => {
@@ -493,7 +493,7 @@ try {
 
   await check('transport failure records only the observed request boundary with code and next step', async () => {
     plan('account.profile', { transportFailure: true });
-    await openCapability('account.profile'); await runCapability('account.profile');
+    await openCapability('account.profile', { expectAutoRun: true });
     const failure = panel('account.profile').locator('.query-request-failure');
     await failure.getByText('调用失败：本地夹具暂时不可用', { exact: true }).waitFor();
     assert.equal(await failure.locator('.query-error-code').innerText(), 'FIXTURE_UNAVAILABLE');
@@ -617,9 +617,38 @@ try {
     await page.emulateMedia({ colorScheme: 'light' });
   });
 
+  await check('verification identity is explicit, clears held results and stays locked during requests', async () => {
+    const selector = page.getByLabel('调用身份', { exact: true });
+    await selector.selectOption(client.id);
+    await nextPaint();
+    assert.equal(await page.locator('.connection-verification').count(), 0, 'changing identity clears the previous verification summary');
+    assert.equal((await card('account.profile').locator('.capability-open').innerText()).trim(), '试一下', 'changing identity clears held capability results');
+    assert.equal((await card('account.profile').locator('.capability-query-summary').innerText()).trim(), '无需参数');
+    const pending = plan('connection.verify', { hold: true, failed: false, nickname: '所选客户端的结果' });
+    await page.getByRole('button', { name: '验证连接', exact: true }).click();
+    await fixtureEvent(pending.arrived, 'selected-client verification arrives');
+    assert.equal(requests.filter(request => request.path.endsWith('/verify')).at(-1).clientId, client.id);
+    await page.getByRole('button', { name: '验证中…', exact: true }).waitFor();
+    await nextPaint();
+    assert(await selector.isDisabled(), 'identity cannot change during verification');
+    pending.released.resolve(); await fixtureEvent(pending.finished, 'selected-client verification finishes');
+    await page.locator('.connection-verification').waitFor();
+    await openCapability('account.profile');
+    await panel('account.profile').getByText('所选客户端的结果', { exact: true }).waitFor();
+    await closeCapability('account.profile');
+    await selector.selectOption(''); await nextPaint();
+    assert.equal(await page.locator('.connection-verification').count(), 0);
+    assert.equal((await card('account.profile').locator('.capability-open').innerText()).trim(), '试一下', 'client results cannot remain under administrator identity');
+    assert.equal((await card('account.profile').locator('.capability-query-summary').innerText()).trim(), '无需参数');
+    await page.getByRole('button', { name: '验证连接', exact: true }).click();
+    await page.locator('.connection-verification').waitFor();
+    assert.equal(requests.filter(request => request.path.endsWith('/verify')).at(-1).clientId, null, 'administrator verification does not invent a client');
+    await layout('verification-explicit-identity'); await screenshot('verification-explicit-identity');
+  });
+
   await check('visible permission link preselects this connection and survives a refresh', async () => {
     await page.getByRole('link', { name: '客户端与权限', exact: true }).click();
-    await page.getByRole('heading', { name: '客户端与授权', exact: true }).waitFor();
+    await page.getByRole('heading', { name: '客户端', exact: true }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('connection_id'), connection.id);
     await page.locator(`section[data-client-id="${client.id}"]`).waitFor();
     assert.equal(await page.locator('[data-client-choice-id]').count(), 0, 'a sole active client needs no selector');
@@ -638,7 +667,7 @@ try {
 
   await check('navigating to another connection cannot carry drafts or late capability results', async () => {
     const pending = plan('account.profile', { hold: true, nickname: '前一个连接的结果' });
-    await openCapability('account.profile'); await runCapability('account.profile'); await fixtureEvent(pending.arrived, 'previous connection request arrives'); await closeCapability('account.profile');
+    await openCapability('account.profile', { expectAutoRun: true }); await fixtureEvent(pending.arrived, 'previous connection request arrives'); await closeCapability('account.profile');
     await page.getByRole('button', { name: '编辑连接配置', exact: true }).click();
     await page.getByLabel('名称', { exact: true }).fill('前一个连接的草稿');
     await page.getByRole('dialog', { name: '编辑连接配置', exact: true }).getByRole('button', { name: '取消', exact: true }).click();
@@ -652,7 +681,7 @@ try {
     assert.equal(await page.locator('.capability-result').count(), 0);
     assert.equal(await page.getByText('前一个连接的结果', { exact: true }).count(), 0);
     await openCapability('notes.list');
-    assert.equal(await panel('notes.list').getByLabel('筛选 JSON', { exact: true }).inputValue(), '{"category":"fixture"}', 'another connection must receive default parameters');
+    assert.equal(await panel('notes.list').getByLabel('输入（JSON）', { exact: true }).inputValue(), '{}', 'another connection must receive default parameters');
     await closeCapability('notes.list');
     await page.getByRole('button', { name: '编辑连接配置', exact: true }).click();
     assert.equal(await page.getByLabel('名称', { exact: true }).inputValue(), otherConnection.label);

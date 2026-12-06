@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createCipheriv, randomBytes } from 'node:crypto';
 import { DbClient, acquireDbLease } from '../../db/dist/index.js';
-import { Vault, vaultContext, isEncryptedBlob, isLegacyBlob } from '../src/vault.js';
+import { Vault, vaultContext, isLegacyBlob } from '../src/vault.js';
 import { discoverEncryptedRecords, migrateEncryptedRecords, rekeyEncryptedRecords } from '../src/maintenance.js';
 import type { VaultDatabase } from '../src/maintenance.js';
 
@@ -28,17 +28,13 @@ async function fixture(mode: 'server' | 'maintenance' = 'maintenance') {
     { sql: 'CREATE TABLE og_action_meta(proposal_id TEXT PRIMARY KEY,result TEXT)' },
     { sql: `INSERT INTO action_proposals(id,client_id,connection_id,capability_id,input,normalized_hash,status) VALUES('proposal','client','connection','write',?,'fixture','pending')`, params: [JSON.stringify(legacy(JSON.stringify({ body: 'private-action-input' })))] },
     { sql: 'INSERT INTO og_action_meta(proposal_id,result) VALUES(?,?)', params: ['proposal', JSON.stringify(legacy(JSON.stringify({ result: 'private-action-result' })))] },
-    { sql: 'INSERT INTO notification_channels(id,type,config) VALUES(?,?,?)', params: ['channel', 'smtp', JSON.stringify({ host: 'fixture.invalid', pass: legacy('private-smtp-password'), to: ['private@example.test'] })] },
-    { sql: `CREATE TABLE monitor_runtime(monitor_id TEXT PRIMARY KEY,config TEXT,state TEXT)` },
-    { sql: 'INSERT INTO monitor_runtime(monitor_id,config,state) VALUES(?,?,?)', params: ['monitor', JSON.stringify({ input: { value: 'private-monitor-input' } }), JSON.stringify({ pending: 'private-monitor-message' })] },
   ]);
   return { db, lease, oldVault: new Vault(OLD), nextVault: new Vault(NEXT) };
 }
 async function snapshot(db: DbClient) {
   return JSON.stringify(await db.rawTransaction([
     { sql: 'SELECT * FROM credentials', mode: 'all' }, { sql: 'SELECT * FROM tasks', mode: 'all' },
-    { sql: 'SELECT * FROM results_cache', mode: 'all' }, { sql: 'SELECT * FROM notification_channels', mode: 'all' },
-    { sql: 'SELECT * FROM audit_log', mode: 'all' },
+    { sql: 'SELECT * FROM results_cache', mode: 'all' }, { sql: 'SELECT * FROM audit_log', mode: 'all' },
   ]));
 }
 
@@ -46,18 +42,13 @@ describe('vault upgrades and atomic offline rekey', () => {
   it('upgrades every persisted category, binds its context and removes legacy plaintext', async () => {
     const { db, lease, oldVault } = await fixture('server');
     const result = await migrateEncryptedRecords(db, oldVault, { heartbeat: () => lease.renew() });
-    expect(result.upgraded).toBe(11);
+    expect(result.upgraded).toBe(8);
     const records = await discoverEncryptedRecords(db);
-    expect(records).toHaveLength(11);
+    expect(records).toHaveLength(8);
     expect(records.every((record) => record.blob && !isLegacyBlob(record.blob))).toBe(true);
     expect(await db.rawQuery("SELECT input FROM tasks WHERE id='task'")).toEqual([{ input: '{}' }]);
-    const [channel] = await db.rawQuery("SELECT config FROM notification_channels WHERE id='channel'") as Array<{ config: string }>;
-    const decrypted = oldVault.decryptJSON<{ pass: string }>(JSON.parse(channel!.config), vaultContext.notification('channel'));
-    expect(decrypted.pass).toBe('private-smtp-password');
-    expect(isEncryptedBlob(decrypted.pass)).toBe(false);
     const raw = await snapshot(db);
     expect(raw).not.toContain('private-task-input');
-    expect(raw).not.toContain('private@example.test');
     expect(await migrateEncryptedRecords(db, oldVault)).toMatchObject({ upgraded: 0 });
   });
 
@@ -65,7 +56,7 @@ describe('vault upgrades and atomic offline rekey', () => {
     const { db, lease, oldVault, nextVault } = await fixture();
     await migrateEncryptedRecords(db, oldVault);
     const result = await rekeyEncryptedRecords(db, oldVault, nextVault, { heartbeat: () => lease.renew() });
-    expect(result.upgraded).toBe(11);
+    expect(result.upgraded).toBe(8);
     for (const record of await discoverEncryptedRecords(db)) {
       expect(() => nextVault.decrypt(record.blob!, record.context)).not.toThrow();
       expect(() => oldVault.decrypt(record.blob!, record.context)).toThrow();
@@ -73,6 +64,39 @@ describe('vault upgrades and atomic offline rekey', () => {
     }
     expect(await migrateEncryptedRecords(db, nextVault)).toMatchObject({ upgraded: 0 });
     expect((await db.getLastAuditEntry()) as { action: string }).toMatchObject({ action: 'vault.rekey' });
+  });
+
+  it('rotates attempt attribution and supports databases before the source column exists', async () => {
+    const { db, oldVault, nextVault } = await fixture();
+    await db.rawRun('CREATE TABLE og_attempts(id TEXT PRIMARY KEY)');
+    await expect(discoverEncryptedRecords(db)).resolves.toHaveLength(8);
+    await db.rawRun('ALTER TABLE og_attempts ADD COLUMN source TEXT');
+    const source = { plugin: { plugin_id: 'example/query', release_digest: 'a'.repeat(64) } };
+    const context: [string, string, string] = ['domain', 'attempt-1', 'data'];
+    await db.rawRun('INSERT INTO og_attempts(id,source) VALUES(?,?)', ['attempt-1', JSON.stringify(oldVault.encryptJSON(source, context))]);
+    await migrateEncryptedRecords(db, oldVault);
+    await rekeyEncryptedRecords(db, oldVault, nextVault);
+    const [row] = await db.rawQuery('SELECT source FROM og_attempts WHERE id=?', ['attempt-1']) as Array<{ source: string }>;
+    expect(nextVault.decryptJSON(JSON.parse(row!.source), context)).toEqual(source);
+    expect(() => oldVault.decryptJSON(JSON.parse(row!.source), context)).toThrow();
+  });
+
+  it('rotates task event attribution and binds it to the task and attempt', async () => {
+    const { db, oldVault, nextVault } = await fixture();
+    await db.rawRun('ALTER TABLE task_events DROP COLUMN source_ciphertext');
+    await expect(discoverEncryptedRecords(db)).resolves.toHaveLength(8);
+    await db.rawRun('ALTER TABLE task_events ADD COLUMN source_ciphertext TEXT');
+    const source = { plugin: { plugin_id: 'example/query', release_digest: 'b'.repeat(64) } };
+    await db.rawRun('INSERT INTO task_events(task_id,event,detail,source_ciphertext) VALUES(?,?,?,?)',
+      ['task', 'retry_scheduled', JSON.stringify({ attempt: 1 }), JSON.stringify(oldVault.encryptJSON(source, vaultContext.taskAttempt('task', 1)))]);
+    await migrateEncryptedRecords(db, oldVault);
+    await rekeyEncryptedRecords(db, oldVault, nextVault);
+    const [row] = await db.rawQuery('SELECT source_ciphertext FROM task_events') as Array<{ source_ciphertext: string }>;
+    const blob = JSON.parse(row!.source_ciphertext);
+    expect(nextVault.decryptJSON(blob, vaultContext.taskAttempt('task', 1))).toEqual(source);
+    expect(() => oldVault.decryptJSON(blob, vaultContext.taskAttempt('task', 1))).toThrow();
+    expect(() => nextVault.decryptJSON(blob, vaultContext.taskAttempt('other-task', 1))).toThrow();
+    expect(() => nextVault.decryptJSON(blob, vaultContext.taskAttempt('task', 2))).toThrow();
   });
 
   it('writes nothing when the old key cannot decrypt even one record', async () => {

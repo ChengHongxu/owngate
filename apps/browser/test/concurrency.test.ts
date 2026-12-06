@@ -99,6 +99,81 @@ describe('/v1/check concurrency', () => {
   })
 })
 
+describe('browser worker shutdown', () => {
+  it('discards success returned after cancellation and does not replay it', async () => {
+    const sm = new FakeSessionManager()
+    let entered = false
+    let calls = 0
+    let release!: () => void
+    const cleanup = new Promise<void>(resolve => { release = resolve })
+    const { app } = await buildBrowserServer({
+      sessionManager: sm,
+      exec: async () => {
+        calls++
+        entered = true
+        await cleanup
+        return { status: 'ok', data: { calls } }
+      },
+    })
+    const body = checkBody('cancelled-result')
+    const pending = post(app, '/v1/check', body).then(response => response)
+    try {
+      await until(() => entered)
+      await post(app, '/v1/cancel', { exec_id: body.exec_id })
+      release()
+      expect((await pending).json().status).toBe('error')
+      const retry = await post(app, '/v1/check', body)
+      expect(retry.json().status).toBe('ok')
+      expect(calls).toBe(2)
+    } finally {
+      release()
+      await pending
+      await app.close()
+    }
+  })
+
+  it('cancels active execution before closing its locked browser and waits for cleanup', async () => {
+    const sm = new FakeSessionManager()
+    let entered = false
+    let aborted = false
+    let release!: () => void
+    let unblock!: () => void
+    const cleanup = new Promise<void>(resolve => { release = resolve })
+    const { app } = await buildBrowserServer({
+      sessionManager: sm,
+      exec: async (_context, _capability, _params, _deadlineMs, signal): Promise<ExecResult> => {
+        entered = true
+        await new Promise<void>(resolve => {
+          unblock = resolve
+          signal!.addEventListener('abort', () => { aborted = true; resolve() }, { once: true })
+        })
+        await cleanup
+        return { status: 'error', error: { code: 'BROWSER_UNAVAILABLE', what_happened: 'execution cancelled', next_step: 'retry', retryable: true } }
+      },
+    })
+    const pending = post(app, '/v1/check', checkBody('shutdown')).then(response => response)
+    let closing: Promise<void> | undefined
+    try {
+      await until(() => entered)
+      closing = app.close()
+      await until(() => aborted, 500)
+      expect(sm.world.launched[0]!.ctx.closed).toBe(false)
+      let closed = false
+      void closing.then(() => { closed = true })
+      await sleep(20)
+      expect(closed).toBe(false)
+    } finally {
+      release()
+      // Let the baseline implementation drain even when it failed to cancel.
+      if (!aborted) unblock?.()
+      await closing
+      await app.close()
+      await pending
+    }
+    expect(sm.world.launched[0]!.ctx.closed).toBe(true)
+  })
+})
+
 // ── Stale entries after idle reclaim ──────────────────────────────────────
 
 describe('SessionManager after the pool closes a browser', () => {

@@ -1,14 +1,21 @@
 import { request } from './api';
 export interface DomainOperation {
   id: string;
-  domain: 'sync' | 'query' | 'conversation';
+  title?: string;
+  description?: string;
+  domain: 'sync' | 'query';
   effect: string;
   input: Record<string, unknown>;
   execution: string;
   runtime: string;
+  subscribable?: {
+    format: 'feed-item/v1';
+    min_interval_seconds?: number;
+  };
 }
 export interface DomainConnector {
   id: string;
+  title?: string;
   version: string;
   permissions: Array<{ id: string; title: string; description?: string }>;
   config: Record<string, unknown>;

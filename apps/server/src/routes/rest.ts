@@ -7,7 +7,11 @@ import { TaskServiceError } from '../tasks/service.js';
 import type { TaskService } from '../tasks/service.js';
 import { effectiveCapabilityState } from '../connection-status.js';
 
+import { requireDomainExecutor } from '../domains/catalog.js';
+import type { ConnectorRegistry } from '../registry.js';
+
 interface RestDeps {
+  registry: Pick<ConnectorRegistry, 'getExecutionBinding'>;
   domains?: import('../domains/application.js').DomainApplication;
   services: InvokeServices;
   invokeOpts: InvokeOptions;
@@ -17,7 +21,7 @@ interface RestDeps {
 export async function registerRestRoutes(app: FastifyInstance, deps: RestDeps) {
   // POST /api/invoke — single capability call
   app.post<{
-    Body: { connection_id: string; capability_id: string; input?: unknown; no_cache?: boolean };
+    Body: { connection_id: string; capability_id: string; input?: unknown; no_cache?: boolean; request_key?: string; resource_id?: string };
   }>('/api/invoke', {
     schema: {
       body: {
@@ -28,6 +32,8 @@ export async function registerRestRoutes(app: FastifyInstance, deps: RestDeps) {
           capability_id: { type: 'string' },
           input: {},
           no_cache: { type: 'boolean' },
+          request_key: { type: 'string', minLength: 1 },
+          resource_id: { type: 'string', minLength: 1 },
         },
       },
     },
@@ -36,11 +42,12 @@ export async function registerRestRoutes(app: FastifyInstance, deps: RestDeps) {
     if (!token) return reply.status(401).send({ error: 'Missing Authorization header' });
 
     const connection = deps.services.connections.get(request.body.connection_id);
-    if (connection && deps.domains?.service.isConnector(connection.connector_id)) {
+    if (connection && deps.registry.getExecutionBinding(connection.connector_id, request.body.capability_id)?.kind === 'domain') {
       const auth = authenticateClient(token, deps.services.auth, deps.invokeOpts.hashToken);
       if (!auth.ok) return reply.status(401).send({ error: auth.error });
       try {
-        const ticket = await deps.domains.call(auth.client.id, { action: 'invoke', connection_id: connection.id, connector_id: connection.connector_id, operation: request.body.capability_id, input: request.body.input ?? {}, no_cache: request.body.no_cache ?? false });
+        const domains = requireDomainExecutor(deps.registry, deps.domains, connection.connector_id, request.body.capability_id);
+        const ticket = await domains.submitTask(auth.client.id, { action: 'invoke', connection_id: connection.id, connector_id: connection.connector_id, operation: request.body.capability_id, input: Object.hasOwn(request.body, 'input') ? request.body.input : {}, no_cache: request.body.no_cache ?? false, ...(request.body.request_key !== undefined ? { request_key: request.body.request_key } : {}), ...(request.body.resource_id !== undefined ? { resource_id: request.body.resource_id } : {}) });
         return reply.status(202).send(ticket);
       } catch (error) {
         const e = error as { status?: number; code?: string };
@@ -103,7 +110,11 @@ function errorStatus(code: ErrorCode | undefined): number {
   switch (code) {
     case 'UNAUTHENTICATED':
     case 'CLIENT_REVOKED': return 401;
-    case 'PERMISSION_DENIED': return 403;
+    case 'PERMISSION_DENIED':
+    case 'APPROVAL_REQUIRED':
+    case 'APPROVAL_REJECTED':
+    case 'POLICY_DENIED': return 403;
+    case 'TOOL_DRIFT_DETECTED': return 409;
     case 'CONNECTION_NOT_FOUND':
     case 'CAPABILITY_NOT_FOUND': return 404;
     case 'INVALID_PARAMS': return 400;

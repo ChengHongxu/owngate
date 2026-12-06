@@ -245,6 +245,41 @@ describe('connection and capability discovery output', () => {
     assertReadOnly()
   })
 
+  it.each([
+    { type: 'boolean' },
+    { type: 'array', items: { type: 'string' }, minItems: 1 },
+    { type: 'null' },
+    { type: 'object', minProperties: 1 },
+    { type: 'object', properties: { source: { type: 'string' } }, oneOf: [{ required: ['source'] }] },
+    { enum: [false, null] },
+    { $ref: '#/$defs/input', $defs: { input: { type: 'string' } } },
+  ])('shows the input schema and an explicit template for %j in a TTY', async input => {
+    connections = [aff]
+    capabilities = [{ ...capability, input }]
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true })
+    await run('cap', 'show', 'AFF', 'feed.list')
+    expect(process.exitCode).toBe(0)
+    expect(output()).toContain(JSON.stringify(input, null, 2))
+    expect(output()).not.toContain('无需输入参数')
+    expect(output()).toContain('将 <JSON> 替换为符合输入 Schema 的 JSON')
+    expect(output()).toContain("owngate query 'AFF' 'feed.list' --input '<JSON>'")
+    assertReadOnly()
+  })
+
+  it.each([
+    { type: 'object', required: ['items'], properties: { items: { type: 'array', items: { type: 'string' } } } },
+    { type: 'array', items: { type: 'number' } },
+    {},
+  ])('shows the complete declared output schema %j in a TTY', async schema => {
+    connections = [aff]
+    capabilities = [{ ...capability, output: schema }]
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true })
+    await run('cap', 'show', 'AFF', 'feed.list')
+    expect(process.exitCode).toBe(0)
+    expect(output()).toContain(`输出 Schema：\n${JSON.stringify(schema, null, 2)}`)
+    assertReadOnly()
+  })
+
   it('shows schema-derived required, type, defaults, choices, and a shell-safe example in a TTY', async () => {
     connections = [aff]
     Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true })

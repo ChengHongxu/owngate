@@ -71,23 +71,29 @@ export async function probeLoginState(
   exec: typeof execCapability,
   req: ProbeRequest,
   timing: ProbeTiming = {},
+  shutdownSignal?: AbortSignal,
 ): Promise<ProbeResponse> {
   if (sessions.isLoginInProgress(req.connectionId)) {
     return { status: 'error', reason: 'login in progress' }
   }
   const deadlineAt = Date.now() + req.deadlineMs
   try {
-    return await withDeadline(req.deadlineMs, (signal) =>
-      sessions.withLockedEntry(
+    return await withDeadline(req.deadlineMs, (deadlineSignal) => {
+      const signal = shutdownSignal
+        ? AbortSignal.any([deadlineSignal, shutdownSignal])
+        : deadlineSignal
+      return sessions.withLockedEntry(
         req.connectionId,
         async (entry) => {
           // A login may have started while this probe waited for the lock.
           if (sessions.isLoginInProgress(req.connectionId)) throw new LoginInProgressError()
-          return probeLocked(entry.context, exec, req, deadlineAt, signal, timing)
+          const result = await probeLocked(entry.context, exec, req, deadlineAt, signal, timing)
+          signal.throwIfAborted()
+          return result
         },
         signal,
-      ),
-    )
+      )
+    })
   } catch (e) {
     if (e instanceof LoginInProgressError) return { status: 'error', reason: 'login in progress' }
     if (e instanceof DeadlineExceededError) {
@@ -111,15 +117,31 @@ async function probeLocked(
   if (!hit && req.successWhen.some((c) => c.type === 'url_not_contains')) {
     signal.throwIfAborted()
     const page = context.pages()[0] ?? (await context.newPage())
-    await page.goto(req.loginUrl, { timeout: remaining(deadlineAt), waitUntil: 'load' })
-    await settle(page, deadlineAt, signal, timing)
-    hit = checkUrlConditions(req.successWhen, [page])
-    if (!hit) {
-      // Still on the login page. A captcha or risk-control page is worth naming.
-      const failure = await detectAuthFailure(page)
-      if (failure && failure.code !== 'LOGIN_REQUIRED') {
-        return { status: 'needs_auth', reason: `${failure.code}: ${failure.what_happened}` }
+    let closing: Promise<void> | undefined
+    const interrupt = () => {
+      // Closing the page interrupts Playwright waits without releasing the
+      // connection lock while navigation or page cleanup is still running.
+      closing ??= Promise.resolve().then(() => page.close()).catch(() => {})
+    }
+    signal.addEventListener('abort', interrupt, { once: true })
+    try {
+      if (signal.aborted) interrupt()
+      signal.throwIfAborted()
+      await page.goto(req.loginUrl, { timeout: remaining(deadlineAt), waitUntil: 'load' })
+      await settle(page, deadlineAt, signal, timing)
+      signal.throwIfAborted()
+      hit = checkUrlConditions(req.successWhen, [page])
+      if (!hit) {
+        // Still on the login page. A captcha or risk-control page is worth naming.
+        const failure = await detectAuthFailure(page)
+        if (failure && failure.code !== 'LOGIN_REQUIRED') {
+          return { status: 'needs_auth', reason: `${failure.code}: ${failure.what_happened}` }
+        }
       }
+    } finally {
+      signal.removeEventListener('abort', interrupt)
+      await closing
+      signal.throwIfAborted()
     }
   }
 

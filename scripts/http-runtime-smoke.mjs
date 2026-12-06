@@ -49,7 +49,7 @@ writeFileSync(controlFile, randomBytes(32).toString('hex'), { mode: 0o400 });
 writeFileSync(credentialFile, `fixture-upstream-${randomBytes(24).toString('hex')}`, { mode: 0o400 });
 writeFileSync(unsafeFile, randomBytes(32).toString('hex'), { mode: 0o444 });
 const networks = [], containers = [];
-const runtimeCaps = ['--cap-drop', 'ALL', '--cap-add', 'SETUID', '--cap-add', 'SETGID', '--cap-add', 'DAC_OVERRIDE', '--security-opt', 'no-new-privileges:true'];
+const runtimeCaps = ['--cap-drop', 'ALL', '--cap-add', 'SETUID', '--cap-add', 'SETGID', '--cap-add', 'KILL', '--cap-add', 'DAC_OVERRIDE', '--security-opt', 'no-new-privileges:true'];
 
 async function healthy(container, url) {
   const deadline = Date.now() + 20_000;
@@ -99,16 +99,17 @@ const serverSource = `
   const credential=readFileSync('/run/secrets/upstream_credential','utf8').trim();
   const connection={id:'http-smoke',connector_id:'fixture',label:'Fixture',config:{},capability_states:{'fixture.read':{status:'supported'}},created_at:'2026-11-03T00:00:00Z',updated_at:'2026-11-03T00:00:00Z'};
   const capability={id:'fixture.read',title:'Read',description:'Local fixture',kind:'query',effect:'read',approval:'never',input:{type:'object'},output:{type:'object',properties:{value:{type:'number'},echoed_auth:{type:'string'}}},cache:null,long_running:false,cancel:'none',idempotency:'native',verify:null,transport:'http',support:{status:'supported'}};
-  const manifest={http:{base:'http://upstream:8080',headers:{Authorization:'Bearer {{secret.token}}'},timeout_ms:10000},capabilityDefs:{'fixture.read':{request:{method:'GET',path:'/data'},output:{value:{from:'value'},echoed_auth:{from:'echoed_auth'}}}},compiled:{}};
+  const manifest={plugin:{plugin_id:'example/http-smoke',release_digest:'a'.repeat(64)},compiled:{http:{base:'http://upstream:8080',headers:{Authorization:'Bearer {{secret.token}}'},timeout_ms:10000},capabilityDefs:{'fixture.read':{request:{method:'GET',path:'/data'},output:{value:{from:'value'},echoed_auth:{from:'echoed_auth'}}}}}};
   const adapterConnection={...connection,id:'adapter-smoke',connector_id:'paged-json-example',label:'Trusted paginated fixture',capability_states:{'records.list':{status:'supported'}}};
   const adapterCapability={...capability,id:'records.list',output:{type:'object',properties:{items:{type:'array','x-sensitivity':'content',items:{type:'object',required:['id','title'],properties:{id:{type:'string'},title:{type:['string','null']}}}},truncated:{type:'boolean'}}}};
   const adapterRequest={method:'ADAPTER',path:'/api/records?page=1',readonly_paths:['/api/records?page=2','/api/records?page=3']};
-  const adapterManifest={http:manifest.http,capabilityDefs:{'records.list':{request:adapterRequest}},compiled:{}};
-  const registry={getManifest:(id)=>id==='paged-json-example'?adapterManifest:manifest,getCredentials:()=>({token:credential})};
+  const adapterManifest={compiled:{http:manifest.compiled.http,capabilityDefs:{'records.list':{request:adapterRequest}}}};
+  let approved=true;
+  const registry={getManifest:(id)=>id==='paged-json-example'?adapterManifest:manifest,getCredentials:()=>({token:credential}),getPluginRuntime:()=>undefined,permitsCapability:(id)=>id!==connection.connector_id||approved};
   const sanitize=(value)=>JSON.parse(JSON.stringify(value).replaceAll(credential,'[REDACTED]'));
   const app=Fastify({logger:false});let latestHandle='';
   app.addHook('onRequest',async(request)=>{if(request.url.startsWith('/internal/http-runtime/'))latestHandle=request.url;});
-  const runtime=new IsolatedHttpRuntime({registry,getConnection:(id)=>id===adapterConnection.id?adapterConnection:connection,runtimeUrl:'http://runtime:5000',secret,brokerOrigin:'http://server:3000',sanitize});
+  const runtime=new IsolatedHttpRuntime({privateOrigins:new Set(['http://upstream:8080']),registry,getConnection:(id)=>id===adapterConnection.id?adapterConnection:connection,runtimeUrl:'http://runtime:5000',secret,brokerOrigin:'http://server:3000',sanitize});
   await runtime.init(app);
   app.get('/health',async()=>({ok:true}));
   app.post('/smoke/query',async()=>runtime.dispatch(connection,capability,{}));
@@ -149,7 +150,31 @@ const serverSource = `
       return {sameOriginOtherPath,otherMethod,otherOrigin,unknownHandle,paused,changedRevision,completedHandle,outcome:result.outcome,privateRequests:stats.privateRequests};
     }finally{connection.paused=false;await fetch('http://upstream:8080/control/release');await running;}
   });
-  app.post('/smoke/assert',async()=>{const result=await runtime.dispatch(connection,capability,{});assert.equal(result.outcome,'success');assert.equal(result.data.value,42);assert.equal(result.data.echoed_auth,'[REDACTED]');assert(!JSON.stringify(result).includes(credential));return{ok:true};});
+  app.post('/smoke/assert',async()=>{const result=await runtime.dispatch(connection,capability,{});assert.equal(result.outcome,'success',JSON.stringify(sanitize(result)));assert.equal(result.data.value,42);assert.equal(result.data.echoed_auth,'[REDACTED]');assert(!JSON.stringify(result).includes(credential));return{ok:true};});
+  app.post('/smoke/grant',async()=>{
+    const stats=async()=>await (await fetch('http://upstream:8080/stats')).json();
+    const before=(await stats()).dataRequests;
+    approved=false;
+    try{
+      const denied=await runtime.dispatch(connection,capability,{});
+      assert.equal(denied.error.code,'CAPABILITY_DISABLED');assert.equal(denied.data,null);
+      assert.equal((await stats()).dataRequests,before,'Unapproved capability must not call upstream');
+    }finally{approved=true;}
+    await fetch('http://upstream:8080/control/hold');
+    const running=runtime.dispatch(connection,capability,{});
+    try{
+      const deadline=Date.now()+5000;
+      while((await stats()).dataRequests===before){if(Date.now()>deadline)throw new Error('Approved request did not reach upstream');await delay(10);}
+      approved=false;
+      const denied=await app.inject({method:'POST',url:latestHandle,payload:{url:'http://upstream:8080/data',method:'GET'}});
+      assert.equal(denied.statusCode,403);
+      await fetch('http://upstream:8080/control/release');
+      const revoked=await running;
+      assert.equal(revoked.error.code,'GRANT_REVOKED');assert.equal(revoked.data,null);
+      assert.equal((await stats()).dataRequests,before+1,'Revoked handle must not send another request');
+    }finally{approved=true;await fetch('http://upstream:8080/control/release');await running;}
+    return{ok:true};
+  });
   app.post('/smoke/adapter',async()=>{
     const expectedItems=[1,2,3].map(page=>({id:'fixture-page-'+page,title:'Page '+page}));
     await fetch('http://upstream:8080/control/records-complete');
@@ -191,6 +216,8 @@ try {
     '--env', 'HTTP_RUNTIME_SECRET_FILE=/run/secrets/http_runtime_secret', '--env', 'HTTP_BROKER_ORIGIN=http://server:3000', runtimeImage]);
   containers.push(runtime);
   await healthy(runtime, 'http://127.0.0.1:5000/health');
+  // Fail early when the final image omits a worker's workspace dependency.
+  inside(runtime, "await import('./packages/connector-runtime/dist/index.js');");
   docker(['create', '--name', server, '--network', internal, '--network-alias', 'server', '--read-only', '--user', '1000:1000', '--security-opt', 'no-new-privileges:true', '--cap-drop', 'ALL',
     '--mount', `type=bind,source=${controlFile},target=/run/secrets/http_runtime_secret,readonly`,
     '--mount', `type=bind,source=${credentialFile},target=/run/secrets/upstream_credential,readonly`, '--entrypoint', 'node', serverImage, '--input-type=module', '--eval', serverSource]);
@@ -200,10 +227,11 @@ try {
   await healthy(server, 'http://127.0.0.1:3000/health');
   inside(server, `
     import assert from 'node:assert/strict';
-    const call=async(path)=>{const r=await fetch('http://127.0.0.1:3000'+path,{method:'POST'});assert(r.ok);return r.json();};
+    const call=async(path)=>{const r=await fetch('http://127.0.0.1:3000'+path,{method:'POST'});const body=await r.text();assert(r.ok,path+' returned '+r.status+': '+body);return JSON.parse(body);};
     const auth=await call('/smoke/auth');
     assert.deepEqual(auth,{unsigned:401,signedMalformed:400,replay:401,tampered:401,wrongMethod:401,wrongPath:401,invalidCallback:400,secretHeaders:400});
     assert.deepEqual(await call('/smoke/assert'),{ok:true});
+    assert.deepEqual(await call('/smoke/grant'),{ok:true});
     assert.deepEqual(await call('/smoke/adapter'),{ok:true});
     const scope=await call('/smoke/scope');
     assert.deepEqual(scope,{sameOriginOtherPath:403,otherMethod:403,otherOrigin:403,unknownHandle:403,paused:403,changedRevision:403,completedHandle:403,outcome:'success',privateRequests:0});
@@ -243,7 +271,7 @@ try {
     import assert from 'node:assert/strict';const response=await fetch('http://127.0.0.1:3000/smoke/query',{method:'POST'});const result=await response.json();
     assert.equal(result.outcome,'error');assert.equal(result.error.code,'CONNECTOR_CRASHED');
   `);
-  console.log('HTTP runtime Docker smoke passed: production signed RPC and replay protection, exact opaque broker scope, credential sanitization, compiled TypeScript adapter with bounded pagination and readonly_paths, separate nobody workers with no capabilities or inherited secrets, private-secret/non-root startup guards, internal network isolation and remote-runtime fail closed.');
+  console.log('HTTP runtime Docker smoke passed: production signed RPC and replay protection, installation approval denial and in-flight revocation, exact opaque broker scope, credential sanitization, compiled TypeScript adapter with bounded pagination and readonly_paths, separate nobody workers with no capabilities or inherited secrets, private-secret/non-root startup guards, internal network isolation and remote-runtime fail closed.');
 } catch (error) {
   console.error(error instanceof Error ? error.stack : String(error));
   for (const container of containers) { try { docker(['logs', '--tail', '35', container], { stdio: 'inherit' }); } catch {} }

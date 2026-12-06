@@ -87,6 +87,63 @@ describe('declarative result presentation', () => {
     expect(() => compilePresentation({ type: 'stats', fields: [{ path }] }, output)).toThrow(/presentation/);
   });
 
+  it('resolves local references for fields, collections and item-relative bindings', () => {
+    const schema = { $defs: {
+      Count: { type: 'integer' },
+      Row: { type: 'object', properties: { count: { $ref: '#/$defs/Count' } } },
+      Rows: { type: 'array', items: { $ref: '#/$defs/Row' } },
+    }, type: 'object', properties: { count: { $ref: '#/$defs/Count' }, rows: { $ref: '#/$defs/Rows' } } };
+    const stats = { type: 'stats', fields: [{ path: 'count', format: 'number' }] };
+    const table = { type: 'table', items: 'rows', columns: [{ path: 'count', format: 'number' }] };
+    expect(compilePresentation(stats, schema)).toEqual(stats);
+    expect(compilePresentation(table, schema)).toEqual(table);
+    schema.$defs.Count.type = 'string';
+    expect(() => compilePresentation(stats, schema)).toThrow(/numeric/);
+    expect(() => compilePresentation(table, schema)).toThrow(/numeric/);
+  });
+
+  it('resolves JSON pointers through schema arrays and escaped definition names', () => {
+    const schema = { definitions: { 'numeric/value~': { allOf: [{ type: 'integer' }] } },
+      type: 'object', properties: { count: { $ref: '#/definitions/numeric~1value~0/allOf/0' } } };
+    const presentation = { type: 'stats', fields: [{ path: 'count', format: 'number' }] };
+    expect(compilePresentation(presentation, schema)).toEqual(presentation);
+    schema.definitions['numeric/value~'].allOf[0]!.type = 'string';
+    expect(() => compilePresentation(presentation, schema)).toThrow(/numeric/);
+    for (const index of ['00', '-1', '-', '1']) {
+      schema.properties.count.$ref = `#/definitions/numeric~1value~0/allOf/${index}`;
+      expect(() => compilePresentation(presentation, schema)).toThrow(/reference/);
+    }
+  });
+
+  it.each(['#/$defs/Missing', '#/$defs/Loop', 'https://example.test/schema', '#/$defs/~2bad'])('rejects unresolved, cyclic or external binding references: %s', ref => {
+    const schema = { $defs: { Loop: { $ref: '#/$defs/Loop' } }, type: 'object', properties: { count: { $ref: ref } } };
+    expect(() => compilePresentation({ type: 'stats', fields: [{ path: 'count', format: 'number' }] }, schema)).toThrow(/reference/);
+  });
+
+  it('rejects bindings crossing nested resource scopes through paths or references', () => {
+    const nested = { $id: 'nested.json', $defs: { Count: { type: 'string' } },
+      type: 'object', properties: { count: { $ref: '#/$defs/Count' } } };
+    const schema = { $id: 'https://example.test/root.json', $defs: { Count: { type: 'integer' }, Nested: nested },
+      type: 'object', properties: {
+        count: { $ref: '#/$defs/Count' }, nested,
+        linked: { $ref: '#/$defs/Nested/properties/count' },
+        rows: { type: 'array', items: nested },
+      } };
+    expect(compilePresentation({ type: 'stats', fields: [{ path: 'count', format: 'number' }] }, schema)).toBeDefined();
+    for (const path of ['nested.count', 'linked']) {
+      for (const format of ['number', 'link']) {
+        expect(() => compilePresentation({ type: 'stats', fields: [{ path, format }] }, schema)).toThrow(/nested \$id/);
+      }
+    }
+    expect(() => compilePresentation({ type: 'table', items: 'rows', columns: [{ path: 'count' }] }, schema)).toThrow(/nested \$id/);
+    expect(compilePresentation({ type: 'json' }, schema)).toEqual({ type: 'json' });
+  });
+
+  it('does not interpret literal data containing $id as a schema resource', () => {
+    const schema = { type: 'object', properties: { count: { type: 'integer', default: { $id: 'literal' } } } };
+    expect(compilePresentation({ type: 'stats', fields: [{ path: 'count', format: 'number' }] }, schema)).toBeDefined();
+  });
+
   it('rejects duplicate bindings regardless of the optional root prefix', () => {
     expect(() => compilePresentation({ type: 'stats', fields: [{ path: 'balance' }, { path: '$.balance' }] }, output)).toThrow(/duplicate field/);
   });
@@ -97,6 +154,13 @@ describe('declarative result presentation', () => {
     { path: '$.profile', format: 'datetime' },
   ])('rejects a format incompatible with its output type: %j', (field) => {
     expect(() => compilePresentation({ type: 'stats', fields: [field] }, output)).toThrow(/requires/);
+  });
+
+  it.each(['number', 'link', 'datetime'])('rejects %s formatting for a null-only output', format => {
+    for (const type of ['null', ['null']]) {
+      const schema = { type: 'object', properties: { value: { type } } };
+      expect(() => compilePresentation({ type: 'stats', fields: [{ path: 'value', format }] }, schema)).toThrow(/requires/);
+    }
   });
 
   it('never treats additional or inherited object properties as a declared binding', () => {

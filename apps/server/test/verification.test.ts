@@ -45,7 +45,7 @@ async function fixture(states: Record<string, SupportState> = {}) {
     return code ? fail(err(code, 'Fixture query failed'), source) : ok({ value: 1 }, source);
   };
   const persisted = async () => (await db.rawQuery('SELECT capability_states FROM connections WHERE id=?', [connection.id]))[0] as { capability_states: string };
-  return { connection, db, verifier, context, result, persisted, invoke, remove: () => { current = undefined; } };
+  return { connection, capabilities, db, verifier, context, result, persisted, invoke, remove: () => { current = undefined; } };
 }
 
 describe('guarded connection observations', () => {
@@ -125,6 +125,29 @@ describe('guarded connection observations', () => {
     expect(JSON.parse((await f.persisted()).capability_states)).toEqual(f.connection.capability_states);
   });
 
+  it('merges durable and ordinary observations without advancing the settings revision', async () => {
+    const f = await fixture();
+    f.capabilities[1]!.execution = { mode: 'durable', domain: 'query', interaction: 'request', effect: 'read', idempotency: 'none', cancel: 'local', concurrency: 'resource', runtime: 'fixture', cache: null, retry: { max_attempts: 1, delay_ms: 100 }, features: [] };
+    await Promise.all([
+      f.verifier.observeDurable(f.connection.id, FIRST, { status: 'supported' }),
+      f.verifier.observe(f.result(SECOND), f.context(SECOND)),
+    ]);
+    expect(f.connection.capability_states[FIRST]?.status).toBe('supported');
+    expect(f.connection.capability_states[SECOND]?.status).toBe('supported');
+    expect(f.connection.updated_at).toBe(REVISION);
+    expect(JSON.parse((await f.persisted()).capability_states)).toEqual(f.connection.capability_states);
+  });
+
+  it('ignores a queued durable observation after settings change', async () => {
+    const f = await fixture();
+    f.capabilities[1]!.execution = { mode: 'durable', domain: 'query', interaction: 'request', effect: 'read', idempotency: 'none', cancel: 'local', concurrency: 'resource', runtime: 'fixture', cache: null, retry: { max_attempts: 1, delay_ms: 100 }, features: [] };
+    const observation = f.verifier.observeDurable(f.connection.id, FIRST, { status: 'supported' });
+    f.connection.updated_at = '2026-02-01T00:00:00.000Z';
+    await observation;
+    expect(f.connection.capability_states[FIRST]).toBeUndefined();
+    expect(JSON.parse((await f.persisted()).capability_states)).toEqual({});
+  });
+
   it('preserves newer execution evidence when an earlier success reaches the observer late', async () => {
     const f = await fixture();
     await f.verifier.observe(f.result(FIRST, 'UPSTREAM_TIMEOUT'), f.context(FIRST, false, 2));
@@ -199,6 +222,7 @@ async function serverFixture(dispatcher: Dispatcher) {
   const server = await buildServer({ dbPath: temp.path, dispatcher });
   cleanup.push(() => server.app.close());
   server.connectorRegistry.register('status-fixture', { id: 'status-fixture', version: '1', title: 'Fixture', transport: 'http',
+    executionBindings: Object.fromEntries([AUTH, FIRST, SECOND].map(id => [id, { kind: 'unavailable', reason: 'missing-implementation' }])),
     capabilities: Object.fromEntries([AUTH, FIRST, SECOND].map(id => [id, capability(id)])), verification: { auth: AUTH, capabilities: [AUTH] } });
   const admin = await adminWithStepUp(server.app);
   const created = await server.app.inject({ method: 'POST', url: '/admin/connections', headers: admin.headers,
@@ -207,8 +231,73 @@ async function serverFixture(dispatcher: Dispatcher) {
   const id = created.json().id as string;
   const query = (capabilityId: string, input: unknown = {}) => server.app.inject({ method: 'POST', url: '/admin/invoke', headers: admin.headers,
     payload: { connection_id: id, capability_id: capabilityId, input, no_cache: true } });
-  return { server, id, query };
+  return { server, id, query, admin };
 }
+
+describe('explicit client verification', () => {
+  async function authorize(f: Awaited<ReturnType<typeof serverFixture>>, capabilities = [FIRST, SECOND]) {
+    const created = await f.server.app.inject({ method: 'POST', url: '/admin/clients', headers: f.admin.headers, payload: { label: 'verification reader' } });
+    expect(created.statusCode).toBe(201);
+    const client = created.json() as { id: string; token: string };
+    const grant = await f.server.app.inject({ method: 'POST', url: '/admin/grants', headers: f.admin.headers,
+      payload: { client_id: client.id, connection_id: f.id, capabilities, visibility: { financial: true } } });
+    expect(grant.statusCode).toBe(201);
+    return client;
+  }
+
+  it.each(['revoke', 'remove-grant', 'reduce-fields'] as const)('fences earlier results when policy changes during a later read: %s', async change => {
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const f = await serverFixture({ dispatch: async (connection, cap) => {
+      if (cap.id === SECOND) { entered(); await wait; }
+      return ok({ value: 123 }, { connection_id: connection.id, connection_label: connection.label, capability_id: cap.id, support: cap.support });
+    } });
+    const manifest = f.server.connectorRegistry.getManifest('status-fixture')!.compiled;
+    manifest.verification = { capabilities: [FIRST, SECOND] };
+    manifest.capabilities[FIRST]!.output = { type: 'object', properties: { value: { type: 'number', 'x-sensitivity': 'financial' } }, required: ['value'] };
+    const client = await authorize(f);
+    const pending = f.server.app.inject({ method: 'POST', url: `/admin/connections/${f.id}/verify?client_id=${client.id}`, headers: f.admin.headers });
+    try {
+      await started;
+      const response = await f.server.app.inject(change === 'revoke'
+        ? { method: 'POST', url: `/admin/clients/${client.id}/revoke`, headers: f.admin.headers, payload: {} }
+        : { method: 'POST', url: '/admin/grants', headers: f.admin.headers, payload: { client_id: client.id, connection_id: f.id,
+          capabilities: change === 'remove-grant' ? [SECOND] : [FIRST, SECOND], visibility: { financial: false } } });
+      expect(response.statusCode).toBe(change === 'revoke' ? 200 : 201);
+    } finally { release(); }
+    const response = await pending;
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json().results[FIRST]).toMatchObject({ outcome: 'error', data: null, error: { code: 'PERMISSION_DENIED' } });
+    expect(response.json().verified).toBe(false);
+  });
+
+  it.each(['needs_auth', 'needs_adapter', 'needs_plan'] as const)('recovers %s only for explicit authorized verification', async status => {
+    const dispatch = vi.fn(async (connection: Connection, cap: Capability) => ok({ value: 1 }, {
+      connection_id: connection.id, connection_label: connection.label, capability_id: cap.id, support: cap.support }));
+    const f = await serverFixture({ dispatch });
+    const client = await authorize(f, [FIRST]);
+    const connection = f.server.services.connections.get(f.id)!;
+    connection.capability_states[FIRST] = { status };
+    await f.server.db.updateConnectionStates(f.id, connection.capability_states, connection.updated_at);
+    const ordinary = await f.server.app.inject({ method: 'POST', url: '/api/invoke', headers: { authorization: `Bearer ${client.token}` },
+      payload: { connection_id: f.id, capability_id: FIRST, input: {}, no_cache: true, verify: true } });
+    expect(ordinary.json().outcome).not.toBe('success');
+    expect(dispatch).not.toHaveBeenCalled();
+    const verify = () => f.server.app.inject({ method: 'POST', url: `/admin/connections/${f.id}/verify?client_id=${client.id}`, headers: f.admin.headers,
+      payload: { capability_id: FIRST, input: {} } });
+    expect((await verify()).json().results[FIRST].outcome).toBe('success');
+    expect(connection.capability_states[FIRST]?.status).toBe('supported');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    connection.capability_states[FIRST] = { status: 'disabled' };
+    expect((await verify()).json().results[FIRST]).toBeUndefined();
+    connection.capability_states[FIRST] = { status };
+    const denied = await f.server.app.inject({ method: 'POST', url: `/admin/connections/${f.id}/verify?client_id=${client.id}`, headers: f.admin.headers,
+      payload: { capability_id: SECOND, input: {} } });
+    expect(denied.json().results[SECOND].error.code).toBe('PERMISSION_DENIED');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('ordinary queries write connection status through the execution gate', () => {
   it('two first ordinary queries succeed concurrently and persist both capability states', async () => {

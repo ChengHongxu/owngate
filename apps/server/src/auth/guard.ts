@@ -105,6 +105,7 @@ export const STEP_UP_ROUTES: readonly string[] = [
   'POST /admin/grants',
   'POST /admin/screen/:connectionId/open',
   'POST /admin/connections/:connectionId/cookies',
+  'DELETE /admin/connections/:id',
 ];
 
 /** Replace every `:name` segment with `:`, so `:id` and `:connectionId` compare equal. */
@@ -140,10 +141,13 @@ export function isAdminPath(path: string): boolean {
  */
 export function createAdminGate(auth: AuthService): onRequestAsyncHookHandler {
   return async function adminGate(request, reply) {
-    // routeOptions.url is the registered pattern; undefined when nothing matched.
+    // routeOptions.url is the registered pattern (or '/*' when @fastify/static
+    // handles fallback), or undefined when nothing matched. Check both so
+    // unmatched /admin/* URLs stay gated even when WEB_ROOT is mounted.
     const pattern = request.routeOptions.url;
-    const path = pattern ?? (request.raw.url ?? '').split('?')[0] ?? '';
-    if (!isAdminPath(path)) return;
+    const rawPath = (request.raw.url ?? '').split(/[?#]/, 1)[0]?.replace(/\/{2,}/g, '/') ?? '';
+    const isAdmin = (pattern !== undefined && isAdminPath(pattern)) || isAdminPath(rawPath);
+    if (!isAdmin) return;
 
     const needsStepUp = pattern !== undefined &&
       (request.routeOptions.config.stepUp === true || isStepUpRoute(request.method, pattern));

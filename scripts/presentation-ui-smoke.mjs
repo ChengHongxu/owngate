@@ -190,13 +190,13 @@ async function closeWorkspace() {
   await modal.getByRole('button', { name: /^关闭/ }).click();
   await modal.waitFor({ state: 'hidden' });
 }
-async function open(id) {
+async function open(id, { expectAutoRun = false } = {}) {
   if (await workspace(id).isVisible()) return;
   await closeWorkspace();
   const before = queryCount();
   await card(id).locator('.capability-open').click();
   await workspace(id).waitFor({ state: 'visible' });
-  assert.equal(queryCount(), before, 'opening a capability must not execute it');
+  if (!expectAutoRun) assert.equal(queryCount(), before, 'opening a capability with existing state or inputs must not execute it');
   assert.equal(await page.locator('dialog[open] [data-capability-workspace]').count(), 1, 'only the selected capability workspace is open');
 }
 async function visit(connectorId) {
@@ -206,11 +206,16 @@ async function visit(connectorId) {
   await card(catalogs[connectorId][0].id).waitFor();
 }
 async function run(id) {
-  await open(id);
+  await closeWorkspace();
   const before = queryCount();
-  await workspace(id).getByRole('button', { name: '试一下', exact: true }).click();
+  const label = (await card(id).locator('.capability-open').innerText()).trim();
+  await card(id).locator('.capability-open').click();
+  await workspace(id).waitFor({ state: 'visible' });
+  if (label !== '试一下') {
+    await workspace(id).getByRole('button', { name: /^(?:试一下|重新查询)$/ }).click();
+  }
   await workspace(id).getByRole('group', { name: '查询结果', exact: true }).waitFor();
-  assert.equal(queryCount(), before + 1, 'the workspace run action must execute exactly one query');
+  assert.equal(queryCount(), before + 1, 'running a capability must execute exactly one query');
 }
 
 try {
@@ -246,6 +251,10 @@ try {
     if (path === '/auth/status') result = { hasUser: true, authenticated: true, stepUp: true, totpEnabled: true, passkeyCount: 0 };
     else if (path === '/admin/connections' && method === 'GET') result = { connections };
     else if (path === '/admin/connectors' && method === 'GET') result = { connectors };
+    else if (path === '/admin/domains/connectors' && method === 'GET') result = { connectors: [] };
+    else if (path === '/admin/clients' && method === 'GET') result = { clients: [] };
+    else if (path === '/admin/subscriptions' && method === 'GET') result = { subscriptions: [] };
+    else if (path === '/admin/plugins' && method === 'GET') result = { plugins: [] };
     else if (path === '/admin/capabilities' && method === 'GET') {
       if (metadataFailure) { status = 503; result = { code: 'FIXTURE_METADATA_UNAVAILABLE', message: '合成元数据暂时不可用' }; }
       else result = { capabilities: catalogs[url.searchParams.get('connector_id')] ?? [] };
@@ -282,12 +291,11 @@ try {
   await check('two capability workspaces keep independent pending states and results across closing and reopening', async () => {
     const first = { arrived: defer(), release: defer() }, second = { arrived: defer(), release: defer() };
     held.set('account.balance', first); held.set('account.usage', second);
-    await workspace('account.balance').getByRole('button', { name: '试一下', exact: true }).click();
+    await workspace('account.balance').getByRole('button', { name: '重新查询', exact: true }).click();
     await event(first.arrived.promise, 'first capability arrives');
     assert(await workspace('account.balance').getByRole('button', { name: '查询中…', exact: true }).isDisabled());
     await closeWorkspace();
-    await open('account.usage');
-    await workspace('account.usage').getByRole('button', { name: '试一下', exact: true }).click();
+    await open('account.usage', { expectAutoRun: true });
     await event(second.arrived.promise, 'second capability arrives');
     assert(await workspace('account.usage').getByRole('button', { name: '查询中…', exact: true }).isDisabled());
     await closeWorkspace();
@@ -300,7 +308,7 @@ try {
     await data('account.usage').getByText('累计消耗', { exact: true }).waitFor();
     await open('account.balance');
     assert(await workspace('account.balance').getByRole('button', { name: '查询中…', exact: true }).isDisabled());
-    first.release.resolve(); await workspace('account.balance').getByRole('button', { name: '试一下', exact: true }).waitFor();
+    first.release.resolve(); await workspace('account.balance').getByRole('button', { name: '重新查询', exact: true }).waitFor();
     await data('account.balance').getByText('当前可用积分', { exact: true }).waitFor();
     assert.equal(await workspace('account.balance').getByText('累计消耗', { exact: true }).count(), 0);
     await closeWorkspace();

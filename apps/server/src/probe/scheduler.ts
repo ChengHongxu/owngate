@@ -46,13 +46,13 @@ export interface ProbeDeps {
    * Runs one capability probe on the browser worker (POST /v1/probe).
    * Throws on transport failure; a TimeoutError / AbortError is a timeout.
    */
-  probe: (connectionId: string, capabilityId?: string) => Promise<{ status: string; reason?: string }>;
+  probe: (connectionId: string, capabilityId?: string, signal?: AbortSignal) => Promise<{ status: string; reason?: string }>;
   /**
    * Returns a target when the connector declares browser login conditions.
    * A whoami query is optional; cookie-only authentication is also supported.
    */
   resolveTarget: (connection: Connection) => ProbeTarget | undefined;
-  audit: (entry: ProbeAuditEntry) => void;
+  audit: (entry: ProbeAuditEntry) => void | Promise<unknown>;
   /** Shares the trusted server execution clock with ordinary invocations. */
   nextSequence: () => number;
   onObserved?: (connectionId: string, capabilityId: string | undefined, sequence: number, updatedIds: string[]) => void;
@@ -101,6 +101,8 @@ export class ProbeScheduler {
   private readonly inflight = new Map<string, Promise<ProbeResult>>();
   private readonly latest = new Map<string, ProbeResult>();
   private lastRunAt: string | null = null;
+  private readonly shutdown = new AbortController();
+  private stopping: Promise<void> | undefined;
 
   constructor(deps: ProbeDeps) {
     const intervalMs = deps.intervalMs ?? DEFAULT_PROBE_INTERVAL_MS;
@@ -113,7 +115,7 @@ export class ProbeScheduler {
 
   /** Runs one probe now, then every intervalMs. Calling twice is a no-op. */
   start(): void {
-    if (this.timer !== undefined) return;
+    if (this.shutdown.signal.aborted || this.timer !== undefined) return;
     this.timer = setInterval(() => {
       void this.runOnce();
     }, this.intervalMs);
@@ -122,10 +124,14 @@ export class ProbeScheduler {
     void this.runOnce();
   }
 
-  stop(): void {
-    if (this.timer === undefined) return;
+  /** Terminal shutdown: cancel local RPC waits and drain all database side effects. */
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     clearInterval(this.timer);
     this.timer = undefined;
+    this.shutdown.abort();
+    this.stopping = Promise.allSettled([...this.inflight.values()]).then(() => undefined);
+    return this.stopping;
   }
 
   /**
@@ -149,6 +155,7 @@ export class ProbeScheduler {
   // A timer tick and an admin "probe now" for the same connection share one
   // browser round-trip instead of racing to write capability_states.
   private probeShared(connectionId: string): Promise<ProbeResult> {
+    if (this.shutdown.signal.aborted) return Promise.resolve(this.stopped(connectionId));
     const existing = this.inflight.get(connectionId);
     if (existing !== undefined) return existing;
     const p = this.probeConnection(connectionId).finally(() => {
@@ -181,12 +188,15 @@ export class ProbeScheduler {
     let outcome: { status: string; reason?: string };
     const sequence = this.deps.nextSequence();
     try {
-      outcome = await this.deps.probe(connectionId, target.whoami);
+      outcome = await this.deps.probe(connectionId, target.whoami, this.shutdown.signal);
     } catch (e) {
+      if (this.shutdown.signal.aborted) return this.stopped(connectionId);
       return isTimeout(e)
         ? this.failure(connectionId, 'timeout', 'probe.timeout', e)
         : this.failure(connectionId, 'error', 'probe.error', e);
     }
+
+    if (this.shutdown.signal.aborted) return this.stopped(connectionId);
 
     // An admin may pause while the network probe is running. Never restore
     // capability state for that connection after the pause took effect.
@@ -209,7 +219,7 @@ export class ProbeScheduler {
       const saved = await this.deps.db.rawRun('UPDATE connections SET capability_states=? WHERE id=? AND updated_at=? AND capability_states=?', [JSON.stringify(next), connectionId, revision, JSON.stringify(previousStates)]);
       if (!saved.changes) return { connectionId, status: 'skipped', reason: 'connection changed while probing' };
     } catch (e) {
-      this.deps.audit({
+      await this.recordAudit({
         action: 'probe.persist_failed',
         target: connectionId,
         detail: { status, error: errorMessage(e) },
@@ -225,7 +235,7 @@ export class ProbeScheduler {
       Object.keys(next).filter(id => next[id] !== previousStates[id]));
 
     if (status === 'needs_auth') {
-      this.deps.audit({
+      await this.recordAudit({
         action: 'probe.needs_auth',
         target: connectionId,
         detail: { whoami: target.whoami, upstream_reason: outcome.reason ?? null },
@@ -269,14 +279,23 @@ export class ProbeScheduler {
     return next;
   }
 
-  private failure(
+  private stopped(connectionId: string): ProbeResult {
+    return { connectionId, status: 'skipped', reason: 'probe scheduler is stopped' };
+  }
+
+  private async recordAudit(entry: ProbeAuditEntry): Promise<void> {
+    // Audit storage failure must not turn a timer tick into an unhandled rejection.
+    try { await this.deps.audit(entry); } catch { /* preserve the probe result */ }
+  }
+
+  private async failure(
     connectionId: string,
     status: 'timeout' | 'error',
     action: string,
     e: unknown,
-  ): ProbeResult {
+  ): Promise<ProbeResult> {
     const message = errorMessage(e);
-    this.deps.audit({ action, target: connectionId, detail: { error: message } });
+    await this.recordAudit({ action, target: connectionId, detail: { error: message } });
     return { connectionId, status, reason: message };
   }
 

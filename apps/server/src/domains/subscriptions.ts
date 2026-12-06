@@ -50,7 +50,21 @@ export interface SubscriptionSource {
   connection_id: string;
   connector_id: string;
   operation?: string | undefined;
+  capability_id?: string | undefined;
   config?: Record<string, unknown> | undefined;
+}
+export function resolveSourceOperation(
+  source: Pick<SubscriptionSource, 'operation' | 'capability_id'>,
+): string | undefined {
+  const op = source.operation?.trim() || undefined;
+  const cap = source.capability_id?.trim() || undefined;
+  if (op && cap && op !== cap) {
+    throw new DomainError('SUBSCRIPTION_SOURCE_AMBIGUOUS', 400);
+  }
+  return op ?? cap;
+}
+export function sourceNamespace(connectionId: string, operation: string): string {
+  return `${connectionId}:${operation}`;
 }
 export function subscriptionSources(data: import('./contract.js').ResourceData): string[] {
   return data.subscription?.sources ?? (data.subscription?.source ? [data.subscription.source] : []);

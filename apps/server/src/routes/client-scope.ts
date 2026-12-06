@@ -3,11 +3,15 @@
 // client-token REST listing (GET /api/connections...) and the MCP
 // list_connections tool, so CLI and MCP always list the same thing.
 
-import { err, isCapabilityRoleAllowed, isClientExpired } from '@owngate/core';
+import { err, isClientExpired } from '@owngate/core';
 import type {
   ApiError, AuthStore, Capability, Client, Connection, ConnectionStore, Grant,
 } from '@owngate/core';
 import { effectiveCapabilityState } from '../connection-status.js';
+import type { CompiledConnector } from '@owngate/connector-runtime';
+
+export type ConnectionDeclaration = Pick<CompiledConnector, 'authDeclaration' | 'resources'> & { contract?: number; connector_title?: string };
+export type GetConnectionDeclaration = (connectorId: string) => ConnectionDeclaration | undefined;
 
 export type ClientAuthResult =
   | { ok: true; client: Client }
@@ -39,7 +43,7 @@ export function authenticateClient(
 }
 
 /** Connection as shown to a client token. Config is never exposed. */
-export interface VisibleConnection {
+export interface VisibleConnection extends ConnectionDeclaration {
   id: string;
   connector_id: string;
   label: string;
@@ -66,13 +70,19 @@ export function listGrantedConnections(
   clientId: string,
   auth: AuthStore,
   connections: ConnectionStore,
+  declaration?: GetConnectionDeclaration,
 ): VisibleConnection[] {
   const out: VisibleConnection[] = [];
   for (const grant of auth.getGrants(clientId)) {
     if (grant.capabilities.length === 0) continue;
     const connection = connections.get(grant.connection_id);
     if (connection === undefined) continue;
+    const metadata = declaration?.(connection.connector_id);
     out.push({
+      ...(metadata?.contract !== undefined ? { contract: metadata.contract } : {}),
+      ...(metadata?.connector_title !== undefined ? { connector_title: metadata.connector_title } : {}),
+      ...(metadata?.authDeclaration !== undefined ? { authDeclaration: structuredClone(metadata.authDeclaration) } : {}),
+      ...(metadata?.resources !== undefined ? { resources: structuredClone(metadata.resources) } : {}),
       id: connection.id,
       connector_id: connection.connector_id,
       label: connection.label,
@@ -94,6 +104,6 @@ export function listGrantedCapabilities(
 ): Capability[] {
   const wildcard = grant.capabilities.includes('*');
   return all
-    .filter((cap) => isCapabilityRoleAllowed(connection, cap) && ((wildcard && cap.kind === 'query') || grant.capabilities.includes(cap.id) || (cap.kind === 'action' && grant.capabilities.includes(`propose:${cap.id}`))))
+    .filter((cap) => (wildcard && cap.kind === 'query') || grant.capabilities.includes(cap.id) || (cap.kind === 'action' && grant.capabilities.includes(`propose:${cap.id}`)))
     .map((cap) => ({ ...cap, support: effectiveCapabilityState(cap, connection.capability_states[cap.id]) }));
 }

@@ -33,7 +33,7 @@ describe('grant field descriptions', () => {
     expect(result.groups).toEqual([
       { key: 'pii', label: '个人信息', fields: ['账本 · 经办人'], count: 1 },
       { key: 'financial', label: '财务数据', fields: ['账本 · 金额', '账本 · 经办人'], count: 2 },
-      { key: 'content', label: '网站内容', fields: ['账本 · 金额'], count: 1 },
+      { key: 'content', label: '内容数据', fields: ['账本 · 金额'], count: 1 },
     ])
   })
 
@@ -45,7 +45,7 @@ describe('grant field descriptions', () => {
     expect(result).toEqual([
       { key: 'pii', label: '个人信息', fields: ['参与人'], count: 1 },
       { key: 'financial', label: '财务数据', fields: ['费用'], count: 1 },
-      { key: 'content', label: '网站内容', fields: ['参与人', '费用'], count: 2 },
+      { key: 'content', label: '内容数据', fields: ['参与人', '费用'], count: 2 },
     ])
   })
 
@@ -69,7 +69,7 @@ describe('grant field descriptions', () => {
       public: { type: 'boolean', title: '可用' },
     }
     Object.defineProperty(properties, '__proto__', { value: { type: 'string' }, enumerable: true })
-    expect(grantFieldGroups([cap(object(properties))])).toEqual([{ key: 'content', label: '网站内容', fields: ['可用'], count: 1 }])
+    expect(grantFieldGroups([cap(object(properties))])).toEqual([{ key: 'content', label: '内容数据', fields: ['可用'], count: 1 }])
   })
 
   it('matches the vault root boundary rather than inventing a root classification gate', () => {

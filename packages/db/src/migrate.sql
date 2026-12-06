@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS task_events (
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   event TEXT NOT NULL,
   detail TEXT,
+  source_ciphertext TEXT,
   at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -105,24 +106,6 @@ CREATE TABLE IF NOT EXISTS results_cache (
   auth_tag TEXT NOT NULL,
   cached_at TEXT NOT NULL DEFAULT (datetime('now')),
   expires_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS monitors (
-  id TEXT PRIMARY KEY,
-  connection_id TEXT NOT NULL,
-  capability_id TEXT NOT NULL,
-  cron TEXT NOT NULL,
-  condition TEXT NOT NULL,
-  channel_id TEXT NOT NULL REFERENCES notification_channels(id),
-  enabled INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS notification_channels (
-  id TEXT PRIMARY KEY,
-  type TEXT NOT NULL,
-  config TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -170,34 +153,7 @@ CREATE TABLE IF NOT EXISTS login_sessions (
   expires_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS channel_upstream_links (
-  connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-  channel_id TEXT NOT NULL,
-  upstream_connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  PRIMARY KEY (connection_id, channel_id)
-);
-
-CREATE TABLE IF NOT EXISTS comparison_links (
-  connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-  view_id TEXT NOT NULL,
-  item_id TEXT NOT NULL,
-  target_connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  PRIMARY KEY (connection_id, view_id, item_id)
-);
-
 CREATE TABLE IF NOT EXISTS og_schema_migrations (
   id TEXT PRIMARY KEY,
   applied_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-
--- Copy legacy associations once. Keeping a marker prevents a deliberately
--- deleted generic association from reappearing when the server restarts.
-BEGIN IMMEDIATE;
-INSERT OR IGNORE INTO comparison_links(connection_id,view_id,item_id,target_connection_id,created_at)
-SELECT connection_id,'channel-upstreams',channel_id,upstream_connection_id,created_at
-FROM channel_upstream_links
-WHERE NOT EXISTS (SELECT 1 FROM og_schema_migrations WHERE id='comparison_links_v1');
-INSERT OR IGNORE INTO og_schema_migrations(id) VALUES('comparison_links_v1');
-COMMIT;

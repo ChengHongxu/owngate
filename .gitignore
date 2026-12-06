@@ -5,10 +5,34 @@ node_modules/
 
 # build outputs
 dist/
+!/connectors/newapi/dist/
+!/connectors/newapi/dist/adapter.mjs
+!/connectors/newapi/dist/outputs.json
+!/connectors/bilibili/dist/
+!/connectors/bilibili/dist/adapter.mjs
+!/connectors/zhihu/dist/
+!/connectors/zhihu/dist/adapter.mjs
+!/connectors/xiaohongshu/dist/
+!/connectors/xiaohongshu/dist/adapter.mjs
+!/connectors/x/dist/
+!/connectors/x/dist/adapter.mjs
+!/connectors/chatgpt/dist/
+!/connectors/chatgpt/dist/adapter.mjs
+# Packaged connector fixtures supply their own adapter files.
+!/apps/server/test/fixtures/connectors/chatgpt/dist/
+!/apps/server/test/fixtures/connectors/chatgpt/dist/adapter.mjs
+!/apps/server/test/fixtures/connectors/newapi/dist/
+!/apps/server/test/fixtures/connectors/newapi/dist/adapter.mjs
+!/apps/server/test/fixtures/connectors/newapi/dist/outputs.json
 dist-test/
 build/
 .next/
 out/
+/cmd/owngated/owngated
+
+# Local planning and review notes
+/docs/plans/
+/docs/reviews/
 
 # env & secrets — never commit these
 .env

@@ -1,6 +1,6 @@
 import {
   filterResultEnvelope,
-  isCapabilityRoleAllowed,
+  isClientExpired,
   type InvokeServices,
   type InvokeOptions,
   type ResultEnvelope,
@@ -32,24 +32,27 @@ export function managedQueryPolicy(
         ? services.capabilities.get(connection.connector_id, capabilityId)
         : undefined;
     if (
-      !client ||
-      !connection ||
+      !client || client.revoked || isClientExpired(client) ||
+      !connection || connection.paused ||
       !grant ||
       !capability ||
       capability.kind !== 'query' ||
       capability.effect !== 'read' ||
-      !isCapabilityRoleAllowed(connection, capability) ||
+      services.capabilities.permits?.(connection.connector_id, capability.id) === false ||
+      ['disabled', 'unsupported'].includes(capability.support.status) ||
+      ['disabled', 'unsupported'].includes(connection.capability_states[capability.id]?.status ?? '') ||
       (!grant.capabilities.includes('*') &&
         !grant.capabilities.includes(capability.id))
     )
       throw new DomainError('CAPABILITY_FORBIDDEN', 403);
-    return { client, grant, capability };
+    return { client, grant, capability, connection };
   };
   return {
+    access,
     authorize: async (owner: string, resource: string) => {
       if (resource !== '*') access(owner, await store.resource(resource));
     },
-    project: async (owner: string, row: ResourceRow, value: unknown) => {
+    project: (owner: string, row: ResourceRow, value: unknown) => {
       const policy = access(owner, row);
       if (!policy) return value;
       if (
@@ -59,7 +62,15 @@ export function managedQueryPolicy(
         'data' in value
       )
         return filterResultEnvelope(
-          value as ResultEnvelope,
+          {
+            ...(value as ResultEnvelope),
+            source: {
+              ...(value as ResultEnvelope).source,
+              support: structuredClone(
+                policy.connection.capability_states[policy.capability.id] ?? policy.capability.support,
+              ),
+            },
+          },
           policy.capability,
           'client',
           options,

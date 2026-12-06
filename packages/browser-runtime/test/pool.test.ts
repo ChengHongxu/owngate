@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { describe, it, expect } from 'vitest'
 import type { BrowserContext } from 'playwright'
-import { BrowserPool } from '../src/pool.js'
+import { BrowserPool, remoteBrowserInitScript } from '../src/pool.js'
 import { XvfbManager } from '../src/xvfb.js'
 
 // ── Fakes ─────────────────────────────────────────────────────────────────
@@ -159,5 +159,69 @@ describe('BrowserPool.acquire', () => {
     await acquiring
     expect(pool.contexts[0]?.closed).toBe(true)
     expect(pool.openNow).toBe(0)
+  })
+
+  it('auto-cancels WebAuthn publicKey prompts with NotAllowedError so remote login does not hang on invisible Passkey dialogs', async () => {
+    const { chromium } = await import('playwright')
+    const browser = await chromium.launch({ headless: true })
+    try {
+      const context = await browser.newContext()
+      await context.addInitScript(remoteBrowserInitScript)
+      const page = await context.newPage()
+      await page.route('https://remote-login-test.invalid/**', (route) =>
+        route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><html><body>ok</body></html>' }),
+      )
+      await page.goto('https://remote-login-test.invalid/')
+
+      const result = await page.evaluate(async () => {
+        const pkc = (globalThis as unknown as {
+          PublicKeyCredential: {
+            isUserVerifyingPlatformAuthenticatorAvailable: () => Promise<boolean>
+            isConditionalMediationAvailable?: () => Promise<boolean>
+          }
+        }).PublicKeyCredential
+        const nav = navigator as unknown as {
+          webdriver: unknown
+          credentials: {
+            get: (opts: unknown) => Promise<unknown>
+            create: (opts: unknown) => Promise<unknown>
+          }
+        }
+        const uvpaa = await pkc.isUserVerifyingPlatformAuthenticatorAvailable()
+        const cma = typeof pkc.isConditionalMediationAvailable === 'function'
+          ? await pkc.isConditionalMediationAvailable()
+          : false
+        let getError = ''
+        try {
+          await nav.credentials.get({ publicKey: { challenge: new Uint8Array(16) } })
+        } catch (err) {
+          getError = err instanceof DOMException ? err.name : String(err)
+        }
+        let createError = ''
+        try {
+          await nav.credentials.create({
+            publicKey: {
+              challenge: new Uint8Array(16),
+              rp: { name: 'Test' },
+              user: { id: new Uint8Array(16), name: 'u', displayName: 'u' },
+              pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+            },
+          })
+        } catch (err) {
+          createError = err instanceof DOMException ? err.name : String(err)
+        }
+        return { webdriver: nav.webdriver, uvpaa, cma, getError, createError }
+      })
+
+      expect(result).toEqual({
+        webdriver: undefined,
+        uvpaa: false,
+        cma: false,
+        getError: 'NotAllowedError',
+        createError: 'NotAllowedError',
+      })
+    } finally {
+      await browser.close()
+    }
   })
 })

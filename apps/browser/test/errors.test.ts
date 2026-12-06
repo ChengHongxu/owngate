@@ -7,7 +7,8 @@ import type { BrowserContext } from 'playwright'
 import { buildBrowserServer } from '../src/main.js'
 import { workerError } from '../src/errors.js'
 import { CODE_CLASSIFICATION, type ErrorCode } from '@owngate/core'
-import type { ExecResult } from '../src/exec.js'
+import type { execCapability } from '../src/exec.js'
+import { execFixtureCapability } from './fixtures/trusted-adapters.js'
 import { FakeSessionManager, SECRET, checkBody, post, signedGet, sleep, until } from './helpers.js'
 
 const EXPECTED = new Map(Object.entries(CODE_CLASSIFICATION).map(([code, value]) => [code, value.retryable]))
@@ -27,13 +28,7 @@ describe('error code contract', () => {
 
 let built: { app: FastifyInstance; sm: FakeSessionManager }[] = []
 
-type Exec = (
-  ctx: BrowserContext,
-  capability: string,
-  params: Record<string, unknown>,
-  deadlineMs: number,
-  signal?: AbortSignal,
-) => Promise<ExecResult>
+type Exec = typeof execCapability
 
 async function server(exec?: Exec) {
   const sm = new FakeSessionManager()
@@ -164,10 +159,10 @@ describe('worker error bodies', () => {
   })
 
   it('/v1/check on a login page → LOGIN_REQUIRED from the real executor', async () => {
-    const { app, sm } = await server()
+    const { app, sm } = await server(execFixtureCapability)
     const entry = await sm.entry('c1')
     await entry.context.pages()[0]!.goto('https://passport.bilibili.com/login')
-    expectSpecError(await post(app, '/v1/check', { ...checkBody('c1'), connector_id: 'bilibili', params: {} }), 'LOGIN_REQUIRED', 200)
+    expectSpecError(await post(app, '/v1/check', { ...checkBody('c1'), connector_id: 'bilibili', trusted_binding: 'bilibili.browser.v1', params: {} }), 'LOGIN_REQUIRED', 200)
   })
 })
 

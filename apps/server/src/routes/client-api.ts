@@ -11,7 +11,7 @@
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { err } from '@owngate/core';
-import type { ApiError, AuthStore, Capability, ConnectionStore } from '@owngate/core';
+import type { ApiError, AuthStore, Capability, Connection, ConnectionStore } from '@owngate/core';
 import {
   authenticateClient,
   extractBearerToken,
@@ -21,12 +21,12 @@ import {
 } from './client-scope.js';
 
 export interface ClientApiDeps {
-  contract?: (connectorId: string) => number | undefined;
+  declaration?: import('./client-scope.js').GetConnectionDeclaration;
   auth: AuthStore;
   connections: ConnectionStore;
   hashToken: (token: string) => string;
   /** All capabilities a connector declares (the registry's listCapabilities). */
-  listCapabilities: (connectorId: string) => Capability[];
+  listCapabilities: (connectorId: string, connection?: Connection) => Capability[];
 }
 
 function sendError(reply: FastifyReply, error: ApiError): FastifyReply {
@@ -38,7 +38,7 @@ export async function registerClientApiRoutes(app: FastifyInstance, deps: Client
   app.get('/api/connections', async (request, reply) => {
     const authn = authenticateClient(extractBearerToken(request.headers.authorization), deps.auth, deps.hashToken);
     if (!authn.ok) return sendError(reply, authn.error);
-    return { connections: listGrantedConnections(authn.client.id, deps.auth, deps.connections).map(connection => ({ ...connection, ...(deps.contract?.(connection.connector_id) ? { contract: deps.contract(connection.connector_id) } : {}) })) };
+    return { connections: listGrantedConnections(authn.client.id, deps.auth, deps.connections, deps.declaration) };
   });
 
   app.get<{ Params: { id: string } }>('/api/connections/:id/capabilities', async (request, reply) => {
@@ -50,7 +50,7 @@ export async function registerClientApiRoutes(app: FastifyInstance, deps: Client
     if (found === undefined) {
       return sendError(reply, err('CONNECTION_NOT_FOUND', `Connection ${id} not found`));
     }
-    const all = deps.listCapabilities(found.connection.connector_id);
+    const all = deps.listCapabilities(found.connection.connector_id, found.connection);
     return {
       connection_id: found.connection.id,
       capabilities: listGrantedCapabilities(found.grant, found.connection, all),

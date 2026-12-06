@@ -13,7 +13,7 @@ export function projectOutput(value: unknown, schema: JSONSchema): unknown {
     if (!properties) return {};
     const source = value as Record<string, unknown>;
     return Object.fromEntries(Object.entries(properties)
-      .filter(([key]) => Object.hasOwn(source, key) && !['__proto__', 'constructor', 'prototype'].includes(key))
+      .filter(([key]) => Object.hasOwn(source, key))
       .map(([key, definition]) => [key, projectOutput(source[key], definition)]));
   }
   return value;

@@ -1,7 +1,7 @@
 // Field policy and secret scrubbing at the common output boundary.
-import type { JSONSchema } from '@owngate/core';
+import type { JSONSchema, SensitivityTag } from '@owngate/core';
 
-export type SensitivityLevel = 'pii' | 'financial' | 'content';
+export type SensitivityLevel = SensitivityTag;
 export interface RedactionContext {
   includeContent?: boolean;
   includePii?: boolean;
@@ -10,6 +10,24 @@ export interface RedactionContext {
 }
 
 const SECRET_KEY = /^(?:password|passwd|secret|token|.*_token|.*_secret|api[_-]?key|authorization|cookie|set-cookie)$/i;
+const JSON_ANNOTATIONS = new Set([
+  'x-sensitivity', 'x-secret', 'x-untrusted', 'writeOnly', 'readOnly', 'deprecated',
+  'title', 'description', '$comment', 'default', 'examples',
+  'x-unit', 'x-scope', 'x-dimension', 'x-unknown-reason', 'x-from',
+]);
+const UNSUPPORTED_OUTPUT_POLICIES = [
+  '$ref', '$dynamicRef', '$recursiveRef', 'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else', 'contentSchema',
+];
+const JSON_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
+
+function isSchema(value: unknown): value is JSONSchema {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isClassifiedJson(schema: JSONSchema): boolean {
+  // Only an explicit, annotation-only classification declares an arbitrary JSON subtree.
+  return Object.hasOwn(schema, 'x-sensitivity') && Object.keys(schema).every(key => JSON_ANNOTATIONS.has(key));
+}
 
 /** Registered credential values never leave errors, audit records or results. */
 export class SecretRedactor {
@@ -51,19 +69,72 @@ export function redact(
   ctx: RedactionContext = {},
 ): { data: unknown; redacted: string[] } {
   const paths: string[] = [];
-  return { data: redactValue(data, schema, ctx, '', paths), redacted: paths };
+  // A container's implicit root classification must not hide explicitly classified children.
+  const defaultContent = typeof data !== 'object' || data === null;
+  return { data: redactValue(data, schema, ctx, '', paths, '', defaultContent), redacted: paths };
 }
 
-function shouldRedact(schema: JSONSchema, ctx: RedactionContext, key: string): boolean {
-  // Secrets remain secret even for the administrator.
-  if (SECRET_KEY.test(key) || schema['writeOnly'] === true || schema['x-secret'] === true || schema['x-sensitivity'] === 'secret') return true;
+function shouldRedact(schema: JSONSchema, ctx: RedactionContext, key: string, defaultContent = true): boolean {
+  // Secrets and credentials remain redacted even for the administrator.
+  if (SECRET_KEY.test(key) || schema['writeOnly'] === true || schema['x-secret'] === true || schema['x-sensitivity'] === 'secret' || schema['x-sensitivity'] === 'credentials') return true;
   if (ctx.includeUntrusted === false && schema['x-untrusted'] === true) return true;
-  const sensitivity = schema['x-sensitivity'] ?? 'content';
+  const classified = Object.hasOwn(schema, 'x-sensitivity');
+  if (!classified && !defaultContent) return false;
+  const sensitivity = classified ? schema['x-sensitivity'] : 'content';
   if (sensitivity === 'pii') return ctx.includePii !== true;
   if (sensitivity === 'financial') return ctx.includeFinancial === false;
   if (sensitivity === 'content') return ctx.includeContent === false;
   // An unrecognized classification must not become a way to bypass policy.
   return true;
+}
+
+/**
+ * Whether every declared output value is readable as an opaque copy, without a field mapping.
+ * Only fixed, closed object shapes, homogeneous arrays and typed scalars are proven safe.
+ * Dynamic keys, unresolved references and unsupported applicators fail closed. Annotation
+ * business values and unused definitions are not policy locations. This does not scrub secrets.
+ */
+export function canReadUnstructuredOutput(schema: JSONSchema, ctx: RedactionContext = {}): boolean {
+  return canReadWholeOutput(schema, ctx, false);
+}
+
+/** Policy for a validated whole materialized channel, including explicitly classified JSON. */
+export function canReadMaterializedOutput(schema: JSONSchema, ctx: RedactionContext = {}): boolean {
+  return canReadWholeOutput(schema, ctx, true);
+}
+
+function canReadWholeOutput(schema: JSONSchema, ctx: RedactionContext, materialized: boolean): boolean {
+  const ancestors = new Set<JSONSchema>();
+  const visit = (node: unknown, key = '', root = false): boolean => {
+    if (!isSchema(node) || ancestors.has(node)) return false;
+    if (['writeOnly', 'x-secret', 'x-untrusted'].some(flag => Object.hasOwn(node, flag) && typeof node[flag] !== 'boolean')) return false;
+    if (materialized && isClassifiedJson(node)) return !shouldRedact(node, ctx, key);
+    const type = node['type'];
+    const types = typeof type === 'string' ? [type] : Array.isArray(type) ? type : [];
+    if (!types.length || types.some(value => typeof value !== 'string' || !JSON_TYPES.has(value))) return false;
+    const defaultContent = !root || types.some(value => value !== 'object' && value !== 'array');
+    if (shouldRedact(node, ctx, key, defaultContent)) return false;
+    if (UNSUPPORTED_OUTPUT_POLICIES.some(keyword => Object.hasOwn(node, keyword))) return false;
+    ancestors.add(node);
+    try {
+      if (types.includes('object')) {
+        const additional = node['additionalProperties'];
+        if (additional !== false && (!materialized || !isSchema(additional) || !visit(additional))) return false;
+        if (['patternProperties', 'propertyNames', 'dependencies', 'dependentSchemas', 'unevaluatedProperties'].some(keyword => Object.hasOwn(node, keyword))) return false;
+        const properties = node['properties'];
+        if (properties !== undefined && !isSchema(properties)) return false;
+        if (!Object.entries(properties ?? {}).every(([name, child]) => visit(child, name))) return false;
+      }
+      if (types.includes('array')) {
+        if (['prefixItems', 'additionalItems', 'contains', 'unevaluatedItems'].some(keyword => Object.hasOwn(node, keyword))) return false;
+        if (!visit(node['items'])) return false;
+      }
+      return true;
+    } finally {
+      ancestors.delete(node);
+    }
+  };
+  return visit(schema, '', true);
 }
 
 function redactValue(
@@ -72,43 +143,38 @@ function redactValue(
   ctx: RedactionContext,
   path: string,
   paths: string[],
+  key = '',
+  defaultContent = true,
 ): unknown {
+  if (shouldRedact(schema, ctx, key, defaultContent)) {
+    paths.push(path);
+    return null;
+  }
   if (value === null || value === undefined) return value;
+  const arbitraryJson = isClassifiedJson(schema);
   if (typeof value === 'object' && !Array.isArray(value)) {
-    const props = (schema['properties'] ?? {}) as Record<string, JSONSchema>;
-    const additional = schema['additionalProperties'];
-    const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value)) {
-      const fieldPath = path ? `${path}.${key}` : key;
-      const child = props[key] ?? (typeof additional === 'object' && additional !== null ? additional as JSONSchema : undefined);
-      if (!child) {
-        // Dynamic output is only permitted when its value schema is explicit.
+    const props = isSchema(schema['properties']) ? schema['properties'] : {};
+    const additional = arbitraryJson ? schema : schema['additionalProperties'];
+    const entries: [string, unknown][] = [];
+    for (const [name, val] of Object.entries(value)) {
+      const fieldPath = path ? `${path}.${name}` : name;
+      const child = Object.hasOwn(props, name) ? props[name] : additional;
+      if (!isSchema(child)) {
+        // Boolean additionalProperties never declares deliverable dynamic fields.
         paths.push(fieldPath);
         continue;
       }
-      if (shouldRedact(child, ctx, key)) {
-        paths.push(fieldPath);
-        out[key] = null;
-      } else {
-        out[key] = redactValue(val, child, ctx, fieldPath, paths);
-      }
+      entries.push([name, redactValue(val, child, ctx, fieldPath, paths, name)]);
     }
-    return out;
+    return Object.fromEntries(entries);
   }
   if (Array.isArray(value)) {
-    const items = schema['items'];
-    if (typeof items !== 'object' || items === null || Array.isArray(items)) {
+    const items = arbitraryJson ? schema : schema['items'];
+    if (!isSchema(items)) {
       paths.push(path);
       return null;
     }
-    return value.map((item, i) => {
-      const fieldPath = `${path}[${i}]`;
-      if (shouldRedact(items as JSONSchema, ctx, '')) {
-        paths.push(fieldPath);
-        return null;
-      }
-      return redactValue(item, items as JSONSchema, ctx, fieldPath, paths);
-    });
+    return value.map((item, i) => redactValue(item, items, ctx, `${path}[${i}]`, paths));
   }
   return value;
 }

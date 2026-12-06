@@ -1,0 +1,78 @@
+{
+  "apiVersion": "owngate.plugin/v1",
+  "id": "owngate/chatgpt",
+  "name": "ChatGPT",
+  "version": "2.0.1",
+  "publisher": "owngate",
+  "summary": "通过受管浏览器 L2 被动截获只读导出与同步 ChatGPT 账号资料与历史对话档案",
+  "engines": {
+    "owngate": ">=0.1.5",
+    "sdk": ">=0.1.5"
+  },
+  "connectors": [
+    {
+      "id": "chatgpt",
+      "manifest": "manifest.yaml",
+      "runtime": {
+        "name": "browser",
+        "entrypoint": "dist/adapter.mjs",
+        "browser": {
+          "account.profile": {
+            "origins": [
+              "https://chatgpt.com"
+            ],
+            "selectors": [],
+            "target": "https://chatgpt.com/",
+            "intercept": {
+              "url_patterns": [
+                "https://chatgpt.com/backend-api/me",
+                "https://chatgpt.com/api/auth/session"
+              ],
+              "max_responses": 4,
+              "max_scrolls": 0,
+              "scroll_wait_ms": 1500
+            }
+          },
+          "conversations.list": {
+            "origins": [
+              "https://chatgpt.com"
+            ],
+            "selectors": [],
+            "target": "https://chatgpt.com/",
+            "intercept": {
+              "url_patterns": [
+                "https://chatgpt.com/backend-api/conversations"
+              ],
+              "max_responses": 10,
+              "max_scrolls": 6,
+              "scroll_wait_ms": 1200,
+              "scroll_selectors": [
+                "nav[aria-label=\"Chat history\"]",
+                "nav"
+              ]
+            }
+          },
+          "conversation.detail": {
+            "origins": [
+              "https://chatgpt.com"
+            ],
+            "selectors": [],
+            "target": "https://chatgpt.com/",
+            "navigations": [
+              "https://chatgpt.com/c/*"
+            ],
+            "intercept": {
+              "url_patterns": [
+                "https://chatgpt.com/backend-api/conversation/*",
+                "https://chatgpt.com/backend-api/conversations/*"
+              ],
+              "max_responses": 4,
+              "max_scrolls": 0,
+              "scroll_wait_ms": 1500
+            }
+          }
+        }
+      }
+    }
+  ]
+}

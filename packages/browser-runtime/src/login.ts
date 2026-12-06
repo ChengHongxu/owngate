@@ -1,10 +1,9 @@
 // Login detection for the browser-driven login flow (design doc §4.4).
 
 import type { BrowserContext } from 'playwright'
+import type { LoginCondition } from '@owngate/core'
 
-export type LoginCondition =
-  | { type: 'cookie'; name: string; domain: string }
-  | { type: 'url_not_contains'; pattern: string }
+export type { LoginCondition } from '@owngate/core'
 
 export interface LoginCheckConfig {
   /** Any one condition holding means logged in (design §13.1). Empty never holds. */

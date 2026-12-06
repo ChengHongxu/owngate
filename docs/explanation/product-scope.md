@@ -1,34 +1,34 @@
 # 产品范围与实现边界
 
-OwnGate 面向个人用户管理自己有权访问的网络账户与服务。一个管理员维护连接，多个受限客户端读取数据。产品目前处于开发阶段，没有多租户隔离、组织协作或公开互联网服务的部署承诺。
+OwnGate 面向个人用户自托管管理自己有权访问的各类数字资产。由一位管理员维护平台插件、连接凭据与授权策略，向多个最小权限的 AI Agent、命令行和自动化客户端开放受控访问。项目仍处于持续开发阶段，面向单人自用与可信内网，尚不提供多租户隔离或公网托管服务承诺。
 
-## 已实现的路径
+## 已落地的核心能力
 
-管理员可以通过 Web 添加连接、保管凭据、执行受管浏览器登录、测试能力，再按连接、能力和字段范围授权客户端。客户端通过 REST、MCP 或 CLI 读取结果；长查询可以提交持久任务，结果在读取时重新检查当前权限。
+- **零内置插件平台**：宿主本体不内置任何具体平台。管理员可通过「插件市场」从本地目录、远程 Ed25519 签名目录、手动上传 `.ogp` 归档，或粘贴单文件声明式 YAML / OpenAPI 3.0 文档按需安装平台插件；支持预览计划、Step-Up 确认、升级/替换/回滚、停用/移除与历史连接迁移。
+- **统一连接与多账号管理**：同一平台插件可添加多条独立连接（如主号、副号或不同实例），集中保管加密凭据或受管浏览器登录态；按连接、能力与字段敏感度精细授权给不同客户端。
+- **统一网关接口**：16 个语义正交的 MCP 工具（Streamable HTTP + CLI stdio 桥接）、统一 CLI（`owngate run` / `query` / `task` / `subscription` / `action`）与 REST API 共享权限校验、缓存、字段脱敏与统一任务视图（普通任务与持久操作合并展示与查询）。
+- **4 级 Policy Engine、Output DLP Guard、批量提案与 MCP 长等待**：内置确定性四级风险分层策略求值器（Tier 0 受限只读 `allow`、Tier 1 配额内可逆写 `allow_with_budget` 超额自动升级、Tier 2 需审批 `require_approval`、Tier 3 硬拒绝 `deny` 不创建提案防审批疲劳）、参数谓词与路径穿越校验；统一 Output DLP Guard 递归扫描云厂商 AK/SK、AI/GitHub/Cloudflare Token、JWT、PEM 私钥、数据库连接串与敏感 PII 并按客户端 `visibility` 自动打码（保留 `owngate/untrusted: true` 与 `dlp.redacted` 审计）；支持 `BatchProposal` 整批前置剪枝与一次 Step-Up 按序执行，以及 MCP `invoke_capability` 审批长等待（Hold-and-Wait，默认 60s 上限 90s，支持批准直返、拒绝即返与超时降级）。
+- **第三方 MCP 托管治理（`runtime: 'mcp'`）**：通过普通连接接入远程 Streamable HTTP / SSE MCP（经 `@owngate/network-policy` DNS 固定防 SSRF 与服务端 Vault 凭据注入，禁止透传客户端 Token）与隔离 `packages/runtime-mcp` 工作器沙箱 Stdio MCP（零 `apps/server` 直接 `spawn`，不接触 SQLite / Vault / 主密钥）；不信任上游 `readOnlyHint`，默认禁用未锁定工具，须经管理员 Step-Up 审定定级并生成密码学 `McpToolPinSnapshot`，探活或调用前检测到 `definition_digest` 漂移立即自动冻结为 `disabled (TOOL_DRIFT_DETECTED)`。
+- **服务器反向隧道代理（`runtime: 'agent-tunnel'` + `owngated`）**：极简纯 Go 零依赖静态二进制 `cmd/owngated`，通过 Step-Up 短效一次性配对码（≤ 180s）与 Ed25519 设备密钥建立反向 WebSocket 隧道（20s 心跳 / 60s TTL、单调 `session_id` 围栏、实时 `ConnectionPresence` 投影、吊销设备即刻断链）；物理消灭裸 Shell，仅暴露 `system.metrics`、`docker.ps`（严格剥离容器 `Env`）、`docker.logs`、`journal.query` 与 `docker.restart` 5 个结构化原子能力并叠加本地配置双保险白名单。
+- **能力级 RSS / Atom 订阅**：任意平台声明了 `subscribable`（`feed-item/v1`）的只读能力均可自由订阅，支持跨平台汇聚及同一连接多个能力并存，提供独立可撤销的 RSS 2.0 / Atom 1.0 Feed 凭证与安全最小同步间隔。
+- **受控非只读 `.ogp` 能力与隔离执行**：`code` 插件运行在独立无网 `runtime-http` 容器（`bwrap` + `prlimit`）；浏览器插件通过 L1（只读文本）/ L2（受限 JSON 截获，支持局部容器白名单滚动 `scroll_selector`，零页面 JS 求值）纯只读隔离 Broker 运行，自动执行与探活默认开启严格出网域名白名单。新实例默认 `actions_paused = 'true'`，全局急停开关对 Tier 1 配额写、Tier 2 审批写与 `BatchProposal` 全部生效；单文件 YAML、OpenAPI 3.0 与浏览器插件严格限定只读。
+- **离线运维**提供管理员密码重置、`vault rekey` 主密钥轮换和 `vault reset` 重置工具。
 
-New API 提供用户与管理员角色的只读查询。社交连接器通过受管浏览器自然产生的响应读取账户资料及已声明的内容能力，不承诺任意网站通用自动化。扩展导入支持受限 HTTP 清单和 OpenAPI 3.0，不接受任意代码上传。
+## 实测边界与诚实声明
 
-监控支持 UTC 五字段 cron、条件判定和 SMTP 通知；停机错过的周期不补跑。既有动作提案可供人工审查，客户端不能通过提案工具批准或执行网站写入。契约 v2 单独提供显式授权的对话生成；这不代表通用网站写操作已开放。
+自动化测试使用本地 HTTP 夹具、真实 Chromium 和一次性 Docker 容器验证协议、界面与运行时隔离。
 
-新增领域框架支持独立内容源、订阅、RSS/Atom、资产 schema、持久会话/消息/附件与业务事件续读。HTTP/MCP 共用资源应用服务；代表连接器和测试边界见[领域验收](../reference/domain-validation.md)。尚无聊天 UI，平台 webhook、浏览器聊天与专用协议仍需具体适配器。
+- 官方示例插件目录（`connectors/` 下的 6 个平台）随仓库提供参考源码与一键签名打包脚本，真实平台网页结构、Cookie 名称、接口字段与风控策略可能随时变动；内容解析遇到未知字段或部分条目失败时返回 `partial` 而非掩盖错误。
+- 以下场景须在目标部署环境中独立实测验证：
+  - 真实平台账号登录、手机扫码、会话失效与触发风控后的人工恢复；
+  - 实体 Passkey / Windows Hello 与目标 HTTPS 证书信任链；
+  - 长期定时同步稳定性、备份恢复及主密钥轮换演练。
 
-## 实测不等于通用兼容
+测试方法与自动化覆盖范围见[测试指南](../guides/testing.md)，领域框架本地夹具验证见[领域验收边界](../reference/domain-validation.md)。
 
-历史开发验证曾在特定已登录实例上取得 New API 六项个人查询、Bilibili 与知乎账户资料，以及部分关注或推荐内容的结果。社交内容中存在未知字段或无法解析的条目，返回 `partial` 而非完整成功。这些观察只覆盖当时的站点部署、账户与接口版本，不代表当前部署、其他 fork 或所有能力已通过验收。
+## 使用边界
 
-以下范围仍需在实际目标环境独立验证：
+- **不托管外部 UI**：OwnGate 只提供受控数据能力、RSS 输出与管理后台，不提供面向最终用户的聊天客户端，也不托管 Agent 生成的外部页面或桌面挂件。
+- **上游缓存与限流约束**：`no_cache` 仅跳过 OwnGate 查询缓存，不绕过上游平台缓存、冷却期或日预算限制；浏览器平台触发风控会自动暂停连接，需管理员人工核查后再恢复。
 
-- New API 管理员能力与其他 fork；小红书、X 及站点接口变化后的能力。
-- 手机扫码、会话过期与风控后的人工恢复、实体 Passkey / Windows Hello。
-- 真实连接经客户端权限链路的端到端查询；真实 SMTP 投递。
-- 长期运行、HTTPS 证书信任、进程托管、备份恢复与主密钥维护演练。
-
-自动化覆盖包括单元测试、本地 HTTP/SMTP 集成、合成页面及真实 Chromium、一次性生产容器。真实浏览器可以加载合成页面，所以“使用 Chromium”本身不能证明第三方账户或平台接口可用。检查方法和证据范围见[测试指南](../guides/testing.md)。
-
-## 对外部应用的责任划分
-
-OwnGate 提供数据与授权，不负责托管 Agent 生成的界面、桌面置顶、跨 MCP 数据组合或脱离会话的运行容器。外部应用可在可信宿主中复用已认证 MCP 会话或 HTTP 客户端，将获准结果传递给自己的 UI。
-
-平台网站可能有缓存、冷却期、日预算和限流。跳过 OwnGate 缓存不意味着上游实时更新；浏览器平台的风控或 429 可能导致持久暂停，需要管理员检查后恢复。
-
-更多设计理由见[架构](architecture.md)，使用入口见[文档导航](../README.md)。
+更多架构细节见[架构与信任边界](architecture.md)，返回[文档导航](../README.md)。

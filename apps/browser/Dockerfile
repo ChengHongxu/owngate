@@ -7,22 +7,23 @@ FROM mcr.microsoft.com/playwright:v1.64.1-noble
 
 # xdpyinfo 由 x11-utils 提供，Xvfb 启动包装用它确认显示已就绪
 RUN apt-get update \
- && apt-get install -y --no-install-recommends x11-utils xvfb \
+ && apt-get install -y --no-install-recommends x11-utils xvfb bubblewrap util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Playwright 镜像的 Node 没有 corepack，直接 npm 全局安装 pnpm
+# Playwright 镜像的 Node 没有 corepack，先全局安装 pnpm 以最大化构建缓存
 ENV PNPM_HOME=/usr/local/share/pnpm
 ENV PATH=$PNPM_HOME:$PATH
+RUN npm install -g pnpm@11.15.1
 
 # 整个工作区一起复制：pnpm 的 workspace 结构必须与 pnpm-workspace.yaml 一致，
 # 只复制部分包会让 --frozen-lockfile 与后续 build 的依赖状态检查失败。
 COPY . .
-RUN npm install -g pnpm@11.15.1 \
- && pnpm install --frozen-lockfile --filter @owngate/browser... \
- && pnpm --filter @owngate/core --filter @owngate/browser-runtime build \
- && pnpm --filter @owngate/browser build
+RUN --mount=type=cache,id=owngate-pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --filter @owngate/browser... --fetch-timeout=120000 --fetch-retries=5 \
+ && pnpm --filter @owngate/browser... build \
+ && rm -rf /app/connectors
 
 # 根文件系统在 Compose 中只读，Chromium 的 crashpad/config/cache 必须走 tmpfs。
 ENV NODE_ENV=production \

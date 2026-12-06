@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 // Local TCP fixtures + real Fastify/SQLite + built UI. No platform accounts.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
@@ -58,6 +59,8 @@ const checks = [];
 try {
   const { buildServer } = await import('../apps/server/dist/main.js');
   const { totpAt } = await import('../apps/server/dist/auth/totp.js');
+  const { taskViewSchema } = await import('../packages/core/dist/index.js');
+  const { compileDomainConnector } = await import('../packages/connector-runtime/dist/domains/index.js');
   await mkdir(join(temp, 'connectors/chatgpt'), { recursive: true });
   await copyFile(join(root, 'connectors/chatgpt/manifest.yaml'), join(temp, 'connectors/chatgpt/manifest.yaml'));
   backend = await buildServer({
@@ -67,8 +70,12 @@ try {
   const origin = await backend.app.listen({ host: '127.0.0.1', port: 0 });
   process.env.OWNGATE_ORIGIN = origin;
   // Add a declared enum to the local fixture to exercise independent stream configuration.
-  const feedDefinition = backend.domainService.registry.get('json-feed').definition;
+  const feedConnector = backend.domainService.registry.get('json-feed');
+  const feedDefinition = structuredClone(feedConnector.definition);
   feedDefinition.config = { ...feedDefinition.config, properties: { ...feedDefinition.config.properties, limit: { type: 'integer', minimum: 1, maximum: 100, default: 20, title: '条目数' }, stream: { type: 'string', enum: ['following', 'recommended'], default: 'recommended', title: '信息流来源', 'x-enum-labels': { following: '关注流', recommended: '推荐流' } } } };
+  backend.domainService.registry.unregister(feedDefinition.id);
+  backend.domainService.registry.register({ ...feedConnector, definition: feedDefinition });
+  backend.connectorRegistry.register(feedDefinition.id, compileDomainConnector(feedDefinition));
   backend.domainService.start();
   const { chromium } = createRequire(join(root, 'apps/browser/package.json'))(
     'playwright',
@@ -177,6 +184,20 @@ try {
   const rpc = mcpBody.split('\n').find((line) => line.startsWith('data:'));
   const ticket = (rpc ? JSON.parse(rpc.slice(5)) : JSON.parse(mcpBody)).result
     .structuredContent;
+  const readTask = async id => {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const response = await context.request.get(origin + '/api/tasks/' + id, {
+        headers: { authorization: 'Bearer ' + client.token },
+      });
+      assert.equal(response.status(), 200);
+      const value = taskViewSchema.parse(await response.json());
+      if (!['pending', 'running'].includes(value.status)) return value;
+      await delay(25);
+    }
+    throw Error('Timed out waiting for common task view');
+  };
+  const mcpTask = await readTask(ticket.id);
   const taskRead = await context.request.post(origin + '/mcp', {
     headers: {
       authorization: 'Bearer ' + client.token,
@@ -189,17 +210,23 @@ try {
       params: { name: 'task_result', arguments: { task_id: ticket.id } },
     },
   });
-  assert((await taskRead.text()).includes('success'));
+  assert.equal(taskRead.status(), 200);
+  const taskText = await taskRead.text();
+  const taskRpc = taskText.split('\n').find(line => line.startsWith('data:'));
+  const taskResult = (taskRpc ? JSON.parse(taskRpc.slice(5)) : JSON.parse(taskText)).result;
+  assert.deepEqual(taskViewSchema.parse(taskResult.structuredContent), mcpTask);
+  assert.equal(mcpTask.status, 'success');
+  assert.equal(mcpTask.result.data.balance, 42);
   const taskSubmit = await context.request.post(origin + '/api/tasks', {
     headers: { authorization: 'Bearer ' + client.token },
     data: { connection_id: conn.id, capability_id: 'query', input: {} },
   });
   assert.equal(taskSubmit.status(), 202);
   const task = await taskSubmit.json();
-  const taskGet = await context.request.get(origin + '/api/tasks/' + task.id, {
-    headers: { authorization: 'Bearer ' + client.token },
-  });
-  assert.equal((await taskGet.json()).state, 'success');
+  const taskView = await readTask(task.id);
+  assert.equal(taskView.status, 'success');
+  assert.equal(taskView.result.outcome, 'success');
+  assert.equal(taskView.result.data.balance, 42);
   const configDir = join(temp, 'cli');
   await mkdir(configDir);
   await writeFile(

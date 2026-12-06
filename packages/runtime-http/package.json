@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.adapters.json",
     "test": "vitest run",
     "start": "node dist/main.js",
-    "clean": "rm -rf dist ../../connectors/paged-json-example/adapter.mjs ../../connectors/paged-json-example/adapter.mjs.map ../../connectors/paged-json-example/adapter.d.mts ../../connectors/paged-json-example/adapter.d.mts.map"
+    "clean": "rm -rf dist"
   },
   "dependencies": {
     "@owngate/core": "workspace:*",

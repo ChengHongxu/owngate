@@ -4,89 +4,51 @@
 
 import { readFileSync } from 'node:fs';
 import { parse as parseYaml } from 'yaml';
+import { Ajv } from 'ajv';
 import { isKnownTransform } from './transforms.js';
+import { validateHttpBase } from './http-base.js';
 import { compilePresentation } from './presentation.js';
-import { compileConnectorViews, compileVerification } from './connector-views.js';
-import type { Capability, ComparisonView, JSONSchema, Transport, VerificationPlan } from '@owngate/core';
+import { compileVerification } from './verification.js';
+import { capabilitySchema, loginConditionSchema, loginConditionsSchema, schemaForValidation, type Capability, type JSONSchema, type LoginCondition, type Transport } from '@owngate/core';
+import { readSchemaComponents, resolveSchemaRefs } from './schema-ref.js';
+import { compileManifestBindings } from './execution-binding.js';
+import { compileCapabilitySubscribable } from './subscription-definition.js';
+import { authConfigSchema, type AuthConfig } from './auth-config.js';
 
 // ── Public types ───────────────────────────────────────────────────────────
 
-/** Login success condition — design doc §4.4.3 (`login.success_when.any[0]`). */
-export type LoginCondition =
-  | { type: 'cookie'; name: string; domain: string }
-  | { type: 'url_not_contains'; pattern: string };
+export type { LoginCondition } from '@owngate/core';
 
-/** Remote-login settings from the manifest `login:` block — design doc §4.4.3. */
-export interface LoginConfig {
-  url: string;
-  successWhen: LoginCondition[];
-  whoami?: string;
-  allowedDomains?: string[];
-  qrSelector?: string;
-}
+import { requestDefinitionSchema } from './request-definition.js';
+import { httpConfigSchema, type HttpConfig } from './http-config.js';
+import { loginConfigSchema, type LoginConfig } from './login-config.js';
+export type { LoginConfig } from './login-config.js';
 
-export interface CompiledConnector {
-  id: string;
-  version: string;
-  title: string;
-  transport: Transport;
-  capabilities: Record<string, Capability>;
-  views?: ComparisonView[];
-  verification?: VerificationPlan;
-  subscription?: { version: 1; capability: string; format: 'social-feed-v1' };
-  login?: LoginConfig;
-  // Manifest blocks preserved for runtime use (dispatcher, registry)
-  config?: Record<string, unknown>;
-  auth?: { type: string; fields?: Record<string, unknown> };
-  discovery?: { quota_ratio: { path: string; from: string } };
-  http?: {
-    base: string;
-    headers?: Record<string, string>;
-    rate_limit?: { rpm: number };
-    timeout_ms?: number;
-  };
-  // Per-capability runtime definitions (request, output mapping, conditions)
-  capabilityDefs?: Record<string, {
-    roles?: Array<'user' | 'admin'>;
-    request: { method: string; path: string; query?: Record<string, string>; readonly_paths?: string[] };
-    output?: Record<string, OutputFieldDef>;
-    success_when?: string;
-    auth_failed_when?: string;
-    data_time?: { now: true };
-  }>;
-}
+import { compiledCapabilityDefinitionSchema, type CompiledCapabilityDefinition } from './compiled-capability.js';
+export type { CompiledCapabilityDefinition } from './compiled-capability.js';
+
+import type { CompiledConnector } from './compiled-connector.js';
+export type { CompiledConnector } from './compiled-connector.js';
 
 // ── Internal manifest shapes ───────────────────────────────────────────────
 
 type AccessKind = 'official_api' | 'private_api' | 'browser';
 type SensitivityKind = 'pii' | 'financial' | 'content';
 
-export interface OutputFieldDef {
-  from: string;
-  type?: string;
-  schema?: JSONSchema;
-  transform?: string;
-  unit?: string;
-  scope?: string;
-  sensitivity?: SensitivityKind;
-}
+import { outputFieldSchema, type OutputFieldDef } from './output-field.js';
+export type { OutputFieldDef } from './output-field.js';
 
-interface CapabilityDef {
+interface CapabilityDef extends CompiledCapabilityDefinition {
   id: string;
   kind: 'query' | 'action';
   effect: string;
   approval?: string;
+  long_running?: boolean;
   cache: { ttl: number } | null;
   title: string;
   description: string;
   input?: JSONSchema;
-  roles?: Array<'user' | 'admin'>;
-  request: { method: string; path: string; query?: Record<string, string>; readonly_paths?: string[] };
-  success_when?: string;
-  auth_failed_when?: string;
-  output?: Record<string, OutputFieldDef>;
   presentation?: unknown;
-  data_time?: { now: true };
 }
 
 interface ManifestRaw {
@@ -94,19 +56,12 @@ interface ManifestRaw {
   version: string;
   title: string;
   access: AccessKind;
+  trustedBrowser?: string;
   config?: Record<string, unknown>;
-  auth?: { type: string; fields?: Record<string, unknown> };
-  discovery?: { quota_ratio: { path: string; from: string } };
-  http?: {
-    base: string;
-    headers?: Record<string, string>;
-    rate_limit?: { rpm: number };
-    timeout_ms?: number;
-  };
+  auth?: AuthConfig;
+  http?: HttpConfig;
   capabilities: CapabilityDef[];
-  views?: unknown;
   verification?: unknown;
-  subscription?: CompiledConnector['subscription'];
   login?: LoginConfig;
 }
 
@@ -179,7 +134,7 @@ function compileOutputSchema(
     return {};
   }
 
-  const properties: Record<string, JSONSchema> = {};
+  const properties: Record<string, JSONSchema> = Object.create(null);
   const required: string[] = [];
   for (const [name, def] of Object.entries(defs)) {
     if (typeof def.from !== 'string' || def.from.length === 0) {
@@ -205,11 +160,17 @@ function compileOutputSchema(
       );
     }
 
-    const numeric = ['quota_to_usd', 'seconds_to_ms', 'ms_to_seconds', 'iso_to_unix', 'number_or_null'];
+    const numeric = ['seconds_to_ms', 'ms_to_seconds', 'iso_to_unix', 'number_or_null'];
     const prop: JSONSchema = {
       ...(def.schema ?? { type: [def.type ?? (numeric.includes(def.transform ?? '') ? 'number' : 'string'), 'null'] }),
       'x-from': def.from,
     };
+    const units = prop['x-units'];
+    if (units !== undefined && (!Array.isArray(units) || units.length === 0 || units.length > 20 ||
+        units.some(unit => typeof unit !== 'string' || unit.length === 0 || unit.length > 100) ||
+        new Set(units).size !== units.length)) {
+      throw new Error(`capability "${capId}" output field "${name}": schema x-units must contain 1–20 unique non-empty strings of at most 100 characters`);
+    }
     if (def.transform !== undefined) prop['x-transform'] = def.transform;
     if (def.unit !== undefined) prop['x-unit'] = def.unit;
     if (def.scope !== undefined) prop['x-scope'] = def.scope;
@@ -247,9 +208,9 @@ function compileCapability(def: CapabilityDef, transport: Transport): Capability
     );
   }
 
-  // cache: query → {ttl} allowed or null; action → must be null
-  if (kind === 'action' && def.cache !== null) {
-    throw new Error(`capability "${id}": "cache" must be null for actions`);
+  // Only read queries may declare a cache.
+  if ((kind === 'action' || effect !== 'read') && def.cache !== null) {
+    throw new Error(`capability "${id}": "cache" must be null for actions or non-read effects`);
   }
   let cache: { ttl: number } | null = null;
   if (def.cache !== null) {
@@ -288,7 +249,7 @@ function compileCapability(def: CapabilityDef, transport: Transport): Capability
   const outputSchema = compileOutputSchema(def.output, id);
   const presentation = compilePresentation(def.presentation, outputSchema, `capability "${id}" presentation`);
 
-  return {
+  return capabilitySchema.parse({
     id,
     kind,
     title: def.title,
@@ -298,15 +259,15 @@ function compileCapability(def: CapabilityDef, transport: Transport): Capability
     input: def.input ?? { type: 'object', additionalProperties: false },
     output: outputSchema,
     ...(presentation ? { presentation } : {}),
+    ...(def.subscribable ? { subscribable: { ...def.subscribable } } : {}),
     cache,
-    long_running: false,
+    long_running: def.long_running ?? false,
     cancel: 'none',
     idempotency: 'none',
     verify: null,
     transport,
     support: kind === 'action' ? { status: 'disabled' } : transport === 'browser' ? { status: 'unverified', reason: '尚未在当前连接中验证' } : { status: 'supported' },
-    ...(def.roles ? { roles: def.roles } : {}),
-  };
+  });
 }
 
 // ── Login block (§4.4.3) ───────────────────────────────────────────────────
@@ -330,22 +291,19 @@ function parseLoginCondition(v: unknown, path: string): LoginCondition {
   const key = keys[0];
   if (key === 'cookie') {
     const cookie = asObject(obj['cookie'], `${path}.cookie`);
-    const name = cookie['name'];
-    if (typeof name !== 'string' || name.length === 0) {
-      throw new Error(`${path}.cookie.name must be a non-empty string, got ${JSON.stringify(name)}`);
+    const parsed = loginConditionSchema.safeParse({ ...cookie, type: 'cookie' });
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0]!;
+      const field = issue.path.length ? `.${issue.path.join('.')}` : '';
+      throw new Error(`${path}.cookie${field}: ${issue.message}`);
     }
-    const domain = cookie['domain'];
-    if (typeof domain !== 'string' || domain.length === 0) {
-      throw new Error(`${path}.cookie.domain must be a non-empty string, got ${JSON.stringify(domain)}`);
-    }
-    return { type: 'cookie', name, domain };
+    if (Object.hasOwn(cookie, 'type')) throw new Error(`${path}.cookie: unsupported field "type"`);
+    return parsed.data;
   }
   if (key === 'url_not_contains') {
-    const pattern = obj['url_not_contains'];
-    if (typeof pattern !== 'string' || pattern.length === 0) {
-      throw new Error(`${path}.url_not_contains must be a non-empty string, got ${JSON.stringify(pattern)}`);
-    }
-    return { type: 'url_not_contains', pattern };
+    const parsed = loginConditionSchema.safeParse({ type: 'url_not_contains', pattern: obj['url_not_contains'] });
+    if (!parsed.success) throw new Error(`${path}.url_not_contains: ${parsed.error.issues[0]!.message}`);
+    return parsed.data;
   }
   throw new Error(`${path}: unknown condition type "${key}" (expected cookie | url_not_contains)`);
 }
@@ -380,7 +338,11 @@ function parseLogin(v: unknown, rootQrSelector: unknown): LoginConfig {
   // Validate every entry so typos surface at load time; every condition is kept
   // (design §4.4.3: "保留 any 里全部条件，现在只取第一条，其余被丢" → now keep all).
   const conditions = any.map((c, i) => parseLoginCondition(c, `manifest.login.success_when.any[${i}]`));
-  const successWhen = conditions;
+  const parsedConditions = loginConditionsSchema.safeParse(conditions);
+  if (!parsedConditions.success) {
+    throw new Error(`manifest.login.success_when.any: ${parsedConditions.error.issues[0]!.message}`);
+  }
+  const successWhen = parsedConditions.data;
 
   const whoami = optionalString(login['whoami'], 'manifest.login.whoami');
 
@@ -403,27 +365,29 @@ function parseLogin(v: unknown, rootQrSelector: unknown): LoginConfig {
   const topQr = optionalString(rootQrSelector, 'manifest.qr_selector');
   const qrSelector = loginQr ?? topQr;
 
-  return {
+  return loginConfigSchema.parse({
     url,
     successWhen,
     ...(whoami !== undefined ? { whoami } : {}),
     ...(allowedDomains !== undefined ? { allowedDomains } : {}),
     ...(qrSelector !== undefined ? { qrSelector } : {}),
-  };
+  });
 }
 
 // ── Manifest validation & compilation ──────────────────────────────────────
 
-function validateManifest(raw: unknown): ManifestRaw {
+function validateManifest(raw: unknown, consumeSchemaBytes?: (bytes: number) => void): ManifestRaw {
   const root = asObject(raw, 'manifest');
   const connector = requireString(root, 'connector', 'manifest');
   const version = requireString(root, 'version', 'manifest');
   const title = requireString(root, 'title', 'manifest');
   const access = requireEnum(root, 'access', ACCESS_KINDS, 'manifest') as AccessKind;
+  const schemas = readSchemaComponents(root['components']);
 
   let config: Record<string, unknown> | undefined;
   if (root["config"] !== undefined) {
-    config = asRecord(root["config"], 'manifest.config');
+    const fields = asRecord(root["config"], 'manifest.config');
+    config = resolveSchemaRefs({ properties: fields }, schemas, consumeSchemaBytes)['properties'] as Record<string, unknown>;
   }
 
   let auth: ManifestRaw['auth'];
@@ -432,8 +396,9 @@ function validateManifest(raw: unknown): ManifestRaw {
     const authType = requireString(authObj, 'type', 'manifest.auth');
     auth = { type: authType };
     if (authObj["fields"] !== undefined) {
-      auth.fields = asRecord(authObj["fields"], 'manifest.auth.fields') as Record<string, unknown>;
+      auth.fields = asRecord(authObj["fields"], 'manifest.auth.fields') as NonNullable<AuthConfig['fields']>;
     }
+    auth = authConfigSchema.parse(auth);
   }
 
   let http: ManifestRaw['http'];
@@ -442,10 +407,11 @@ function validateManifest(raw: unknown): ManifestRaw {
     http = {
       base: requireString(httpObj, 'base', 'manifest.http'),
     };
+    validateHttpBase(http.base);
     if (httpObj["headers"] !== undefined) {
       // Headers are string values (templates), not nested objects — validate accordingly.
       const hdrsObj = asObject(httpObj["headers"], 'manifest.http.headers');
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = Object.create(null);
       for (const k of Object.keys(hdrsObj)) {
         const hv = hdrsObj[k];
         if (typeof hv !== 'string') {
@@ -461,25 +427,19 @@ function validateManifest(raw: unknown): ManifestRaw {
       if (typeof rpm !== 'number' || !Number.isFinite(rpm) || rpm <= 0) {
         throw new Error('manifest.http["rate_limit"].rpm must be a positive number');
       }
-      http["rate_limit"] = { rpm };
+      http["rate_limit"] = { ...rl, rpm };
     }
     if (httpObj["timeout_ms"] !== undefined) {
-      if (typeof httpObj["timeout_ms"] !== 'number' || httpObj["timeout_ms"] <= 0) {
-        throw new Error('manifest.http["timeout_ms"] must be a positive number');
+      if (typeof httpObj["timeout_ms"] !== 'number' || !Number.isInteger(httpObj["timeout_ms"]) ||
+          httpObj["timeout_ms"] < 1 || httpObj["timeout_ms"] > 2_147_483_647) {
+        throw new Error('manifest.http["timeout_ms"] must be an integer between 1 and 2147483647');
       }
       http["timeout_ms"] = httpObj["timeout_ms"];
     }
+    http = httpConfigSchema.parse({ ...httpObj, ...http });
   }
 
-  let discovery: ManifestRaw['discovery'];
-  if (root['discovery'] !== undefined) {
-    const block = asObject(root['discovery'], 'manifest.discovery');
-    const ratio = asObject(block['quota_ratio'], 'manifest.discovery.quota_ratio');
-    discovery = { quota_ratio: {
-      path: requireString(ratio, 'path', 'manifest.discovery.quota_ratio'),
-      from: requireString(ratio, 'from', 'manifest.discovery.quota_ratio'),
-    } };
-  }
+  if (root['discovery'] !== undefined) throw new Error('manifest.discovery is unsupported; declare adapter readonly_paths instead');
 
   if (!Array.isArray(root["capabilities"]) || root["capabilities"].length === 0) {
     throw new Error('manifest.capabilities must be a non-empty array');
@@ -490,6 +450,13 @@ function validateManifest(raw: unknown): ManifestRaw {
   for (let i = 0; i < root["capabilities"].length; i++) {
     const capRaw = asObject(root["capabilities"][i], `manifest.capabilities[${i}]`);
     const capId = requireString(capRaw, 'id', `manifest.capabilities[${i}]`);
+    const input = capRaw['input'] === undefined ? undefined
+      : resolveSchemaRefs(asObject(capRaw['input'], `capability ${capId} input`), schemas, consumeSchemaBytes);
+    for (const field of ['execution', 'idempotency', 'retry', 'cancel', 'reconcile', 'verify']) {
+      if (Object.hasOwn(capRaw, field)) {
+        throw new Error(`capability "${capId}": unsupported execution policy field "${field}"`);
+      }
+    }
     if (seenIds.has(capId)) {
       throw new Error(`manifest.capabilities[${i}]: duplicate capability id "${capId}"`);
     }
@@ -530,7 +497,7 @@ function validateManifest(raw: unknown): ManifestRaw {
     let query: Record<string, string> | undefined;
     if (requestObj['query'] !== undefined) {
       const rawQuery = asObject(requestObj['query'], `manifest.capabilities[${i}].request.query`);
-      query = {};
+      query = Object.create(null) as Record<string, string>;
       for (const [field, name] of Object.entries(rawQuery)) {
         if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(field) || typeof name !== 'string' || !name || name.length > 100 || /[\r\n\0]/.test(name)) throw new Error(`capability "${capId}": invalid query mapping`);
         query[field] = name;
@@ -546,8 +513,7 @@ function validateManifest(raw: unknown): ManifestRaw {
         if (!value.startsWith('/') || value.startsWith('//') || value.length > 2000 || /[\\\r\n\0#]/.test(value)) throw new Error(`capability "${capId}": readonly_paths requires same-origin absolute paths`);
         const plain = value.replace(/\{\{\s*input\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, '/placeholder');
         if (/[{}]/.test(plain)) throw new Error(`capability "${capId}": readonly_paths only supports input field templates`);
-        const input = capRaw['input'] === undefined ? {} : asObject(capRaw['input'], `capability ${capId} input`);
-        const properties = input['properties'] === undefined ? {} : asObject(input['properties'], `capability ${capId} input properties`);
+        const properties = input?.['properties'] === undefined ? {} : asObject(input['properties'], `capability ${capId} input properties`);
         for (const match of value.matchAll(/\{\{\s*input\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g)) {
           const field = properties[match[1]!];
           const type = typeof field === 'object' && field !== null ? (field as Record<string, unknown>)['type'] : undefined;
@@ -563,7 +529,7 @@ function validateManifest(raw: unknown): ManifestRaw {
     let output: Record<string, OutputFieldDef> | undefined;
     if (capRaw["output"] !== undefined) {
       const outObj = asRecord(capRaw["output"], `manifest.capabilities[${i}].output`);
-      output = {};
+      output = Object.create(null) as Record<string, OutputFieldDef>;
       for (const [name, fieldRaw] of Object.entries(outObj)) {
         const fieldObj = asObject(fieldRaw, `manifest.capabilities[${i}].output.${name}`);
         const from = requireString(
@@ -579,7 +545,7 @@ function validateManifest(raw: unknown): ManifestRaw {
           }
           def.type = type;
         }
-        if (fieldObj['schema'] !== undefined) def.schema = asObject(fieldObj['schema'], `capability ${capId} output ${name} schema`);
+        if (fieldObj['schema'] !== undefined) def.schema = resolveSchemaRefs(asObject(fieldObj['schema'], `capability ${capId} output ${name} schema`), schemas, consumeSchemaBytes);
         if (fieldObj["transform"] !== undefined) {
           if (typeof fieldObj["transform"] !== 'string' || fieldObj["transform"].length === 0) {
             throw new Error(
@@ -615,7 +581,8 @@ function validateManifest(raw: unknown): ManifestRaw {
           }
           def.sensitivity = fieldObj["sensitivity"] as SensitivityKind;
         }
-        output[name] = def;
+        // Retain declaration keys so strict validation also rejects misspellings.
+        output[name] = outputFieldSchema.parse({ ...fieldObj, ...def });
       }
     }
 
@@ -626,40 +593,59 @@ function validateManifest(raw: unknown): ManifestRaw {
       cache,
       title: capTitle,
       description: capDesc,
-      request: { method, path, ...(query ? { query } : {}), ...(readonlyPaths ? { readonly_paths: readonlyPaths } : {}) },
-      ...(capRaw['input'] !== undefined ? { input: asObject(capRaw['input'], `capability ${capId} input`) } : {}),
+      request: requestDefinitionSchema.parse({ ...requestObj, method, path, ...(query ? { query } : {}), ...(readonlyPaths ? { readonly_paths: readonlyPaths } : {}) }),
+      ...(input !== undefined ? { input } : {}),
       ...(output !== undefined ? { output } : {}),
       ...(capRaw['presentation'] !== undefined ? { presentation: capRaw['presentation'] } : {}),
     };
-    if (capRaw['roles'] !== undefined) {
-      const roles = capRaw['roles'];
-      if (!Array.isArray(roles) || !roles.length || roles.some((role) => role !== 'user' && role !== 'admin')) {
-        throw new Error(`capability "${capId}": roles must be a non-empty array of user | admin`);
-      }
-      capDef.roles = [...new Set(roles)] as Array<'user' | 'admin'>;
+    if (capRaw['long_running'] !== undefined) {
+      if (typeof capRaw['long_running'] !== 'boolean') throw new Error(`capability "${capId}": long_running must be a boolean`);
+      capDef.long_running = capRaw['long_running'];
     }
-    if (typeof capRaw['approval'] === 'string') capDef.approval = capRaw['approval'];
-    if (typeof capRaw["success_when"] === 'string') capDef.success_when = capRaw["success_when"];
-    if (typeof capRaw["auth_failed_when"] === 'string') capDef.auth_failed_when = capRaw["auth_failed_when"];
-    if (capRaw["data_time"] !== undefined) capDef.data_time = capRaw["data_time"] as { now: true };
+    if (capRaw['roles'] !== undefined) {
+      throw new Error(`capability "${capId}": roles is unsupported`);
+    }
+    if (capRaw['subscribable'] !== undefined) {
+      capDef.subscribable = compileCapabilitySubscribable(
+        capRaw['subscribable'],
+        { kind, effect },
+        `capability "${capId}".subscribable`,
+      );
+    }
+    if (capRaw['approval'] !== undefined) {
+      if (typeof capRaw['approval'] !== 'string') throw new Error(`capability "${capId}": "approval" must be one of never | always | policy`);
+      capDef.approval = capRaw['approval'];
+    }
+    for (const field of ['success_when', 'auth_failed_when'] as const) {
+      if (capRaw[field] !== undefined) {
+        const expression = capRaw[field];
+        if (typeof expression !== 'string' || expression.trim().length === 0) throw new Error(`capability "${capId}": ${field} must be a non-empty string`);
+        capDef[field] = expression;
+      }
+    }
+    if (capRaw['data_time'] !== undefined) {
+      const dataTime = asObject(capRaw['data_time'], `capability "${capId}": data_time`);
+      if (dataTime['now'] !== true || Object.keys(dataTime).some(key => key !== 'now')) throw new Error(`capability "${capId}": data_time must be { now: true }`);
+      capDef.data_time = { now: true };
+    }
     capabilities.push(capDef);
   }
 
-  let subscription: CompiledConnector['subscription'];
   if (root['subscription'] !== undefined) {
-    const declaration = asObject(root['subscription'], 'manifest.subscription');
-    const capability = capabilities.find(c => c.id === declaration['capability']);
-    if (Object.keys(declaration).some(k => !['version', 'capability', 'format'].includes(k)) ||
-        declaration['version'] !== 1 || declaration['format'] !== 'social-feed-v1' ||
-        !capability || capability.kind !== 'query' || capability.effect !== 'read')
-      throw new Error('manifest.subscription: expected version 1, social-feed-v1 and an existing read query');
-    subscription = { version: 1, format: 'social-feed-v1', capability: capability.id };
+    throw new Error('manifest.subscription is unsupported; declare capability-level subscribable instead');
   }
+  if (root['views'] !== undefined) {
+    throw new Error('manifest.views is unsupported');
+  }
+
+  const trustedBrowser = root['trusted_browser'];
+  if (trustedBrowser !== undefined && (access !== 'browser' || typeof trustedBrowser !== 'string' || !/^[a-z][a-z0-9.-]{0,127}$/.test(trustedBrowser)))
+    throw new Error('manifest.trusted_browser: expected a browser binding identifier');
 
   const login = root['login'] !== undefined ? parseLogin(root['login'], root['qr_selector']) : undefined;
 
   return {
-    ...(subscription ? { subscription } : {}),
+    ...(typeof trustedBrowser === 'string' ? { trustedBrowser } : {}),
     connector,
     version,
     title,
@@ -667,60 +653,63 @@ function validateManifest(raw: unknown): ManifestRaw {
     ...(config !== undefined ? { config } : {}),
     ...(auth !== undefined ? { auth } : {}),
     ...(http !== undefined ? { http } : {}),
-    ...(discovery !== undefined ? { discovery } : {}),
     capabilities,
-    ...(root['views'] !== undefined ? { views: root['views'] } : {}),
     ...(root['verification'] !== undefined ? { verification: root['verification'] } : {}),
     ...(login !== undefined ? { login } : {}),
   };
 }
 
-export function loadManifest(yamlString: string): CompiledConnector {
+export function loadManifest(yamlString: string, consumeSchemaBytes?: (bytes: number) => void): CompiledConnector {
   const raw = parseYaml(yamlString);
-  const manifest = validateManifest(raw);
+  const manifest = validateManifest(raw, consumeSchemaBytes);
 
   const transport = transportForAccess(manifest.access);
-  const capabilities: Record<string, Capability> = {};
-  const capabilityDefs: Record<string, {
-    roles?: Array<'user' | 'admin'>;
-    request: { method: string; path: string; query?: Record<string, string>; readonly_paths?: string[] };
-    output?: Record<string, OutputFieldDef>;
-    success_when?: string;
-    auth_failed_when?: string;
-    data_time?: { now: true };
-  }> = {};
+  const capabilities: Record<string, Capability> = Object.create(null);
+  const capabilityDefs: Record<string, CompiledCapabilityDefinition> = Object.create(null);
 
+  const validator = new Ajv({ strict: false, validateFormats: false });
   for (const def of manifest.capabilities) {
-    capabilities[def.id] = compileCapability(def, transport);
-    capabilityDefs[def.id] = {
-      ...(def.roles ? { roles: def.roles } : {}),
+    const capability = compileCapability(def, transport);
+    for (const [position, schema] of [['input', capability.input], ['output', capability.output]] as const) {
+      try {
+        validator.compile(schemaForValidation(schema));
+      } catch (error) {
+        throw new Error(`capability "${def.id}" ${position} schema: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        // Keep the metaschema cache, but never share capability reference scopes.
+        validator.removeSchema();
+      }
+    }
+    capabilities[def.id] = capability;
+    capabilityDefs[def.id] = compiledCapabilityDefinitionSchema.parse({
+      ...(def.subscribable ? { subscribable: { ...def.subscribable } } : {}),
       request: def.request,
       ...(def.output ? { output: def.output } : {}),
       ...(def.success_when ? { success_when: def.success_when } : {}),
       ...(def.auth_failed_when ? { auth_failed_when: def.auth_failed_when } : {}),
       ...(def.data_time ? { data_time: def.data_time } : {}),
-    };
+    });
   }
 
-  const views = compileConnectorViews(manifest.views, capabilities, manifest.config);
   const verification = compileVerification(manifest.verification, capabilities);
 
-  return {
-    ...(manifest.subscription ? { subscription: manifest.subscription } : {}),
+  const compiled: CompiledConnector = {
+    ...(manifest.trustedBrowser ? { trustedBrowser: manifest.trustedBrowser } : {}),
     id: manifest.connector,
     version: manifest.version,
     title: manifest.title,
     transport,
     capabilities,
-    ...(views !== undefined ? { views } : {}),
+    executionBindings: {},
     ...(verification !== undefined ? { verification } : {}),
     ...(manifest.login !== undefined ? { login: manifest.login } : {}),
     ...(manifest.config !== undefined ? { config: manifest.config } : {}),
     ...(manifest.auth !== undefined ? { auth: manifest.auth } : {}),
     ...(manifest.http !== undefined ? { http: manifest.http } : {}),
-    ...(manifest.discovery !== undefined ? { discovery: manifest.discovery } : {}),
     capabilityDefs,
   };
+  compiled.executionBindings = compileManifestBindings(compiled);
+  return compiled;
 }
 
 export function loadManifestFile(path: string): CompiledConnector {

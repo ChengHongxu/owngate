@@ -33,6 +33,17 @@ describe('pathGet', () => {
     expect(pathGet(root, '$.data.missing')).toBeUndefined();
   });
 
+  it('reads only own source properties, including explicitly supplied special names', () => {
+    const names = ['__proto__', 'constructor', 'toString', 'prototype'];
+    const own = Object.fromEntries(names.map(name => [name, 'available']));
+    for (const name of names) {
+      expect(pathGet({}, `$['${name}']`)).toBeUndefined();
+      expect(pathGet({ data: {} }, `$.data['${name}']`)).toBeUndefined();
+      expect(pathGet(own, `$['${name}']`)).toBe('available');
+    }
+    expect(pathGet(Object.create({ value: 'inherited' }), '$.value')).toBeUndefined();
+  });
+
   it('bracket notation for member access', () => {
     expect(pathGet(root, "$['data']['quota']")).toBe(500);
   });
@@ -148,14 +159,6 @@ describe('renderTemplate', () => {
 // ── Transforms ────────────────────────────────────────────────────────────
 
 describe('applyTransform', () => {
-  it('quota_to_usd converts with ratio', () => {
-    expect(applyTransform('quota_to_usd', 500000, { quota_per_unit: 1000 })).toBe(500);
-  });
-
-  it('quota_to_usd returns null when ratio unknown', () => {
-    expect(applyTransform('quota_to_usd', 500, {})).toBeNull();
-  });
-
   it('seconds_to_ms', () => {
     expect(applyTransform('seconds_to_ms', 3, {})).toBe(3000);
   });

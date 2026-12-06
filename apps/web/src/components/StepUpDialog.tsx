@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { ApiError, authApi, setStepUpPrompt, type AuthStatus } from '../lib/api'
+import { ApiError, authApi, setStepUpPrompt, type Account, type AuthStatus } from '../lib/api'
 import { describeAuthError } from '../lib/http'
 import type { StepUpReason } from '../lib/http'
 import { currentWebAuthnEnv, describeWebAuthnError, passkeySupport } from '../lib/webauthn'
@@ -13,14 +13,18 @@ import { currentWebAuthnEnv, describeWebAuthnError, passkeySupport } from '../li
 export function StepUpDialog({
   status,
   onOpenSecurity,
+  initialOpen = false,
 }: {
   status: AuthStatus
   onOpenSecurity: () => void
+  initialOpen?: boolean
 }) {
   const qc = useQueryClient()
+  const formId = useId()
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const resolverRef = useRef<((ok: boolean) => void) | null>(null)
-  const [open, setOpen] = useState(false)
+  const cachedUsername = qc.getQueryData<Account>(['auth-account'])?.username ?? ''
+  const [open, setOpen] = useState(initialOpen)
   const [code, setCode] = useState('')
   const [password, setPassword] = useState('')
   const [reason, setReason] = useState<StepUpReason>('step_up')
@@ -112,14 +116,15 @@ export function StepUpDialog({
       className="dialog"
       onCancel={(e) => e.preventDefault()}
     >
-      <div className="dialog-body">
+      {open && <div className="dialog-body">
         <p className="card-title">{reason === 'setup' ? '确认首次配置' : '需要二次验证'}</p>
         <p className="muted small">
           {reason === 'setup' ? '再次输入密码后，可在 5 分钟内配置第一种验证方式。此确认不授权其他敏感操作。' : '验证通过后 15 分钟内同类操作不再询问。已注册 Passkey 时须使用 Passkey。'}
         </p>
 
         {reason === 'setup' && <form className="form tight" onSubmit={(e) => { e.preventDefault(); void viaSetup() }}>
-          <label>当前密码<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required autoFocus /></label>
+          <input id={`${formId}-setup-username`} type="text" name="username" autoComplete="username" value={cachedUsername} readOnly hidden tabIndex={-1} aria-hidden="true" />
+          <label htmlFor={`${formId}-setup-password`}>当前密码<input id={`${formId}-setup-password`} name="current_password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required autoFocus /></label>
           <div className="card-actions"><button className="primary" type="submit" disabled={busy !== null}>{busy === 'setup' ? '验证中…' : '确认密码'}</button></div>
         </form>}
 
@@ -143,10 +148,13 @@ export function StepUpDialog({
               void viaTotp()
             }}
           >
-            <label>当前密码<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
-            <label>
+            <input id={`${formId}-totp-username`} type="text" name="username" autoComplete="username" value={cachedUsername} readOnly hidden tabIndex={-1} aria-hidden="true" />
+            <label htmlFor={`${formId}-totp-password`}>当前密码<input id={`${formId}-totp-password`} name="current_password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
+            <label htmlFor={`${formId}-totp-code`}>
               TOTP 验证码
               <input
+                id={`${formId}-totp-code`}
+                name="totp"
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
                 inputMode="numeric"
@@ -188,7 +196,7 @@ export function StepUpDialog({
         <div className="card-actions dialog-foot">
           <button className="link" onClick={() => settle(false)}>取消</button>
         </div>
-      </div>
+      </div>}
     </dialog>
   )
 }

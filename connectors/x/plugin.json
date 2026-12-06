@@ -1,0 +1,73 @@
+{
+  "apiVersion": "owngate.plugin/v1",
+  "id": "owngate/x",
+  "name": "X",
+  "version": "1.0.0",
+  "publisher": "owngate",
+  "summary": "通过受管浏览器只读截获 X 个人资料与时间线信息流",
+  "engines": {
+    "owngate": ">=0.1.5",
+    "sdk": ">=0.1.5"
+  },
+  "connectors": [
+    {
+      "id": "x",
+      "manifest": "manifest.yaml",
+      "runtime": {
+        "name": "browser",
+        "entrypoint": "dist/adapter.mjs",
+        "browser": {
+          "account.profile": {
+            "origins": [
+              "https://x.com",
+              "https://api.x.com",
+              "https://twitter.com",
+              "https://api.twitter.com"
+            ],
+            "selectors": [],
+            "target": "https://x.com/home",
+            "intercept": {
+              "url_patterns": [
+                "https://x.com/i/api/graphql/*/Viewer",
+                "https://api.x.com/graphql/*/Viewer",
+                "https://x.com/i/api/graphql/*/UserByScreenName",
+                "https://api.x.com/graphql/*/UserByScreenName",
+                "https://twitter.com/i/api/graphql/*/Viewer",
+                "https://api.twitter.com/graphql/*/Viewer"
+              ],
+              "max_responses": 6,
+              "max_scrolls": 0,
+              "scroll_wait_ms": 1500
+            }
+          },
+          "feed.list": {
+            "origins": [
+              "https://x.com",
+              "https://api.x.com",
+              "https://twitter.com",
+              "https://api.twitter.com"
+            ],
+            "selectors": [],
+            "target": "https://x.com/home",
+            "navigations": [
+              "https://x.com/home"
+            ],
+            "intercept": {
+              "url_patterns": [
+                "https://x.com/i/api/graphql/*/HomeTimeline",
+                "https://x.com/i/api/graphql/*/HomeLatestTimeline",
+                "https://api.x.com/graphql/*/HomeTimeline",
+                "https://api.x.com/graphql/*/HomeLatestTimeline",
+                "https://twitter.com/i/api/graphql/*/HomeTimeline",
+                "https://twitter.com/i/api/graphql/*/HomeLatestTimeline"
+              ],
+              "max_responses": 12,
+              "max_scrolls": 6,
+              "scroll_wait_ms": 1500
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -144,6 +144,7 @@ async function fixture({ width = 1280, height = 900, colorScheme = 'light', pref
         return respond(200, { ok: true, totpEnabled: true });
       }
       if (url.pathname === '/admin/connections' && method === 'GET') return respond(200, { connections: [] });
+      if (url.pathname === '/admin/connectors' && method === 'GET') return respond(200, { connectors: [] });
       if ((url.pathname === '/auth/account' && method === 'PATCH') || (url.pathname === '/auth/account/password' && method === 'POST')) {
         assert.equal(body.current_password, currentPassword, 'fixture uses only its synthetic current password');
         if (state.hold) await new Promise(resolve => { state.release = resolve; });

@@ -13,154 +13,22 @@
 import http from 'node:http'
 import net from 'node:net'
 import dns from 'node:dns/promises'
+import {
+  publicAddress,
+  fakeIpAddress,
+  fakeIpHostnameEligible,
+  fakeIpEnabled,
+  checkedAddress,
+  dnsFamilyAnswers,
+} from '@owngate/network-policy'
 import { Buffer } from 'node:buffer'
 import { realpathSync, readFileSync } from 'node:fs'
 import { PolicyRegistry, makeControlVerifier } from './policy.js'
 import { pathToFileURL } from 'node:url'
 
 const LISTEN_PORT = parseInt(process.env['EGRESS_PROXY_PORT'] ?? '3128', 10)
-// ── Blocked IP ranges ──────────────────────────────────────────────────────
-// Based on the IANA IPv4 / IPv6 Special-Purpose Address Registries. Ranges
-// that are partly globally reachable (192.0.0.0/24, 2001::/32) are blocked
-// whole: a browser loading public sites never needs them.
-
-const BLOCKED_IPV4_CIDRS = [
-  ['0.0.0.0', 8],         // "this network"; connecting to 0.0.0.0 reaches localhost on Linux
-  ['10.0.0.0', 8],        // RFC 1918
-  ['100.64.0.0', 10],     // shared address space (CGNAT)
-  ['127.0.0.0', 8],       // loopback
-  ['169.254.0.0', 16],    // link-local (cloud metadata lives here)
-  ['172.16.0.0', 12],     // RFC 1918
-  ['192.0.0.0', 24],      // IETF protocol assignments
-  ['192.0.2.0', 24],      // TEST-NET-1
-  ['192.88.99.0', 24],    // deprecated 6to4 relay anycast
-  ['192.168.0.0', 16],    // RFC 1918
-  ['198.18.0.0', 15],     // benchmarking
-  ['198.51.100.0', 24],   // TEST-NET-2
-  ['203.0.113.0', 24],    // TEST-NET-3
-  ['224.0.0.0', 4],       // multicast
-  ['240.0.0.0', 4],       // reserved
-  ['255.255.255.255', 32], // limited broadcast (inside 240/4, listed for clarity)
-]
-
-// IPv4-mapped addresses (::ffff:0:0/96) are not in this table: isBlockedAddress
-// unwraps them and applies the IPv4 rules, because a dual-stack socket
-// connecting to ::ffff:a.b.c.d reaches exactly a.b.c.d.
-//
-// Translation prefixes that embed an IPv4 address (IPv4-compatible ::/96,
-// SIIT ::ffff:0:0:0/96, NAT64 64:ff9b::/96 and 64:ff9b:1::/48, Teredo
-// 2001::/32, 6to4 2002::/16) are blocked as whole prefixes instead of
-// extracting the embedded IPv4 and checking it. Extraction is easy to get
-// wrong (Teredo stores the address XOR-ed, local NAT64 prefixes can use other
-// prefix lengths), and with a matching route these prefixes lead to internal
-// IPv4 hosts. Normal browsing of public sites never uses them.
-const BLOCKED_IPV6_CIDRS = [
-  ['::', 128],            // unspecified
-  ['::1', 128],           // loopback
-  ['::', 96],             // IPv4-compatible (deprecated), e.g. ::127.0.0.1
-  ['::ffff:0:0:0', 96],   // IPv4-translated (SIIT), e.g. ::ffff:0:127.0.0.1
-  ['64:ff9b::', 96],      // NAT64 well-known prefix
-  ['64:ff9b:1::', 48],    // NAT64 local-use prefix
-  ['100::', 64],          // discard-only
-  ['2001::', 32],         // Teredo
-  ['2001:2::', 48],       // benchmarking
-  ['2001:10::', 28],      // ORCHID (deprecated)
-  ['2001:20::', 28],      // ORCHIDv2
-  ['2001:db8::', 32],     // documentation
-  ['2002::', 16],         // 6to4
-  ['3fff::', 20],         // documentation
-  ['5f00::', 16],         // SRv6 SIDs
-  ['fc00::', 7],          // unique local
-  ['fe80::', 10],         // link-local
-  ['fec0::', 10],         // site-local (deprecated)
-  ['ff00::', 8],          // multicast
-]
-
-// Only 2000::/3 is allocated for global unicast. Anything outside it that the
-// table above does not name (e.g. a future special-purpose prefix) is blocked.
-const IPV6_GLOBAL_UNICAST = ['2000::', 3]
-
-function ipToLong(ip) {
-  const parts = ip.split('.').map(Number)
-  if (parts.length !== 4) return NaN
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
-}
-
-function cidrToRange(cidr, prefix) {
-  const base = ipToLong(cidr)
-  // Use unsigned arithmetic throughout: a signed mask (0xffffffff << 16) is
-  // negative and would make the masked base negative too, never matching the
-  // unsigned IP value returned by ipToLong.
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
-  const lo = (base & mask) >>> 0
-  const hi = (lo | (~mask >>> 0)) >>> 0
-  return [lo, hi]
-}
-
-const IPV4_RANGES = BLOCKED_IPV4_CIDRS.map(([cidr, prefix]) => cidrToRange(cidr, prefix))
-
-
-function isBlockedIPv4(ip) {
-  const long = ipToLong(ip)
-  if (isNaN(long)) return true
-  return IPV4_RANGES.some(([lo, hi]) => long >= lo && long <= hi)
-}
-
-/** Expand an IPv6 address into its 8 16-bit groups (handles :: and a dotted IPv4 tail). */
-function ipv6Groups(ip) {
-  let addr = ip
-  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(addr)
-  if (tail) {
-    const v4 = ipToLong(tail[1])
-    addr = addr.slice(0, tail.index) + ((v4 >>> 16).toString(16)) + ':' + ((v4 & 0xffff).toString(16))
-  }
-  const [head, rest] = addr.split('::')
-  const h = head ? head.split(':') : []
-  const r = rest === undefined ? [] : rest ? rest.split(':') : []
-  const fill = rest === undefined ? [] : new Array(8 - h.length - r.length).fill('0')
-  return [...h, ...fill, ...r].map((g) => parseInt(g, 16))
-}
-
-/** 8 16-bit groups as one 128-bit BigInt. */
-function groupsToBigInt(groups) {
-  return groups.reduce((acc, g) => (acc << 16n) | BigInt(g), 0n)
-}
-
-/** [network, mask] pair for a 128-bit prefix match. */
-function ipv6Prefix(cidr, prefix) {
-  const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(128 - prefix)
-  return [groupsToBigInt(ipv6Groups(cidr)) & mask, mask]
-}
-
-const IPV6_RANGES = BLOCKED_IPV6_CIDRS.map(([cidr, prefix]) => ipv6Prefix(cidr, prefix))
-const IPV6_GLOBAL = ipv6Prefix(...IPV6_GLOBAL_UNICAST)
-
-function inIPv6Range(value, [net6, mask]) {
-  return (value & mask) === net6
-}
-
-/**
- * True when the address must not be reached through the proxy.
- * Anything that is not a valid IPv4/IPv6 literal is treated as blocked.
- * IPv4-mapped IPv6 (::ffff:0:0/96) is unwrapped and checked under IPv4 rules;
- * any other IPv6 address must lie in 2000::/3 and outside BLOCKED_IPV6_CIDRS.
- */
 export function isBlockedAddress(ip) {
-  if (typeof ip !== 'string') return true
-  let addr = ip.trim()
-  if (addr.startsWith('[') && addr.endsWith(']')) addr = addr.slice(1, -1)
-  const zone = addr.indexOf('%')
-  if (zone >= 0) addr = addr.slice(0, zone)
-  if (net.isIPv4(addr)) return isBlockedIPv4(addr)
-  if (!net.isIPv6(addr)) return true
-  const g = ipv6Groups(addr)
-  if (g.length !== 8 || g.some((x) => isNaN(x))) return true
-  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
-    return isBlockedIPv4(`${g[6] >>> 8}.${g[6] & 0xff}.${g[7] >>> 8}.${g[7] & 0xff}`)
-  }
-  const value = groupsToBigInt(g)
-  if (IPV6_RANGES.some((range) => inIPv6Range(value, range))) return true
-  return !inIPv6Range(value, IPV6_GLOBAL)
+  return !publicAddress(ip)
 }
 
 function log(level, msg, extra = {}) {
@@ -213,11 +81,11 @@ const defaultResolver = {
  * `resolver` defaults to node:dns/promises; tests inject a fake with the
  * same resolve4 / resolve6 shape.
  */
-export async function resolveAndCheck(hostname, resolver = defaultResolver) {
+export async function resolveAndCheck(hostname, resolver = defaultResolver, { allowFakeIp = fakeIpEnabled() } = {}) {
   let host = hostname ?? ''
   if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1)
   if (!host) return { allowed: false, ip: null, reason: 'missing host' }
-  // Numeric IPs are checked directly
+  // Numeric IPs are checked directly — never exempt raw IP literals under Fake-IP mode.
   if (net.isIP(host)) {
     if (isBlockedAddress(host)) return { allowed: false, ip: host, reason: 'blocked IP' }
     return { allowed: true, ip: host }
@@ -228,17 +96,21 @@ export async function resolveAndCheck(hostname, resolver = defaultResolver) {
     (async () => resolver.resolve4(host))(),
     (async () => resolver.resolve6(host))(),
   ])
-  const addrs4 = v4.status === 'fulfilled' && Array.isArray(v4.value) ? v4.value : []
-  const addrs6 = v6.status === 'fulfilled' && Array.isArray(v6.value) ? v6.value : []
-  const addrs = [...addrs4, ...addrs6]
-  if (addrs.length === 0) return { allowed: false, ip: null, reason: 'DNS resolution failed' }
-  for (const ip of addrs) {
-    if (isBlockedAddress(ip)) {
-      return { allowed: false, ip, reason: `resolved to blocked IP ${ip}` }
+  try {
+    const answers = [...dnsFamilyAnswers(v4, 4), ...dnsFamilyAnswers(v6, 6)]
+    const fakeIpOk = allowFakeIp && fakeIpHostnameEligible(host)
+    const blocked = answers.find(answer => !publicAddress(answer.address) && !(fakeIpOk && fakeIpAddress(answer.address)))
+    if (blocked) {
+      const hint = !allowFakeIp && fakeIpAddress(blocked.address)
+        ? ' (RFC 2544 Fake-IP range; set EGRESS_ALLOW_FAKE_IP=true if host uses transparent TUN Fake-IP proxy)'
+        : ''
+      return { allowed: false, ip: blocked.address, reason: `resolved to blocked IP ${blocked.address}${hint}` }
     }
+    const selected = checkedAddress(answers, { allowFakeIp: fakeIpOk })
+    return { allowed: true, ip: selected.address }
+  } catch {
+    return { allowed: false, ip: null, reason: 'DNS resolution failed' }
   }
-  // Prefer IPv4 when available (A answers come first)
-  return { allowed: true, ip: addrs[0] }
 }
 
 // ── Header sanitizing (RFC 9110 §7.6.1) ───────────────────────────────────
@@ -326,11 +198,13 @@ async function handleConnect(opts, req, clientSocket, head) {
   }
 
   if (!opts.registry.allows(creds, hostname)) {
+    log('warn', 'CONNECT denied by allowlist', { hostname, connection_id: creds.username })
     clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
     return
   }
   const check = await opts.check(hostname)
   if (!opts.registry.allows(creds, hostname)) {
+    log('warn', 'CONNECT denied by allowlist', { hostname, connection_id: creds.username })
     clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
     return
   }
@@ -494,7 +368,12 @@ export function startServer(port = LISTEN_PORT) {
   const secretFile = process.env['EGRESS_CONTROL_SECRET_FILE']
   const controlSecret = secretFile ? readFileSync(secretFile, 'utf8').trim() : process.env['EGRESS_CONTROL_SECRET']
   const server = createProxyServer({ controlSecret })
-  server.listen(port, '0.0.0.0', () => log('info', `egress-proxy listening on port ${port}`))
+  server.listen(port, '0.0.0.0', () => {
+    log('info', `egress-proxy listening on port ${port}`)
+    if (fakeIpEnabled()) {
+      log('warn', 'egress-proxy Fake-IP compatibility enabled (198.18.0.0/15 for resolved public domains only; numeric IPs and internal domains stay blocked)')
+    }
+  })
   process.on('SIGTERM', () => { server.closeAllConnections(); server.close(() => process.exit(0)) })
   return server
 }

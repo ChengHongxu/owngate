@@ -32,6 +32,7 @@ const additions: Record<string, Record<string, string>> = {
     tags: "TEXT NOT NULL DEFAULT '[]'",
   },
   clients: { expires_at: 'TEXT' },
+  task_events: { source_ciphertext: 'TEXT' },
   grants: { visibility: 'TEXT' },
   tasks: {
     actor_kind: "TEXT NOT NULL DEFAULT 'client'", actor_id: 'TEXT',

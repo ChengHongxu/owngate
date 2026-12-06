@@ -33,6 +33,15 @@
 .revoked-feed-credentials { margin-top: 1rem; }
 .revoked-feed-credentials > summary { cursor: pointer; color: var(--muted); }
 
+.subscription-dialog-form { max-width: none; }
+.subscription-interval-field { display: grid; gap: 10px; }
+.subscription-interval-presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.subscription-interval-presets button { min-height: 34px; padding: 5px 12px; font-size: 13px; }
+.subscription-source-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.subscription-capability-single { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.subscription-capabilities-block { display: grid; gap: 8px; }
+.subscription-op-config { display: grid; gap: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.subscription-op-config-title { margin: 0; }
 .subscription-sources-editor { display: grid; gap: 0.75rem; }
 .subscription-source-row { border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem; min-width: 0; display: grid; gap: 0.75rem; }
 .subscription-source-row legend { padding-inline: 0.25rem; font-size: 13px; color: var(--muted); }

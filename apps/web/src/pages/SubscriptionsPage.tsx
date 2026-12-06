@@ -1,6 +1,7 @@
 import { SubscriptionSourcesEditor, serializeSources, useSubscriptionCatalog, type SourceSelection } from '../components/SubscriptionSourcesEditor';
 import { inputFields, initialFields } from '../lib/schema-fields';
-import { useId, useState } from 'react';
+import { minIntervalSecondsForSources, operationInputSchema } from '../lib/subscription-selection';
+import { useEffect, useId, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { createPortal } from 'react-dom';
 import { Link } from '@tanstack/react-router';
@@ -14,7 +15,7 @@ import { SubscriptionSyncError } from '../components/SubscriptionSyncError';
 import { PageDialog } from '../components/PageDialog';
 import { HelpTip } from '../components/HelpTip';
 import { Icon } from '../components/Icon';
-import { CreateSubscriptionDialog } from '../components/CreateSubscriptionDialog';
+import { CreateSubscriptionDialog, SyncIntervalField } from '../components/CreateSubscriptionDialog';
 import './connection-gateway.css';
 
 const syncState: Record<string, string> = {
@@ -30,7 +31,13 @@ const syncState: Record<string, string> = {
   cancelled: '已取消',
 };
 
-export function SubscriptionsPage() {
+export function SubscriptionsPage({
+  createPrefill,
+  onClearCreatePrefill,
+}: {
+  createPrefill?: { connectionId?: string; capabilityId?: string };
+  onClearCreatePrefill?: () => void;
+} = {}) {
   const list = useQuery({
     queryKey: ['subscriptions'],
     queryFn: subscriptionsApi.list,
@@ -40,23 +47,31 @@ export function SubscriptionsPage() {
     queryKey: ['connections'],
     queryFn: api.listConnections,
   });
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState(Boolean(createPrefill));
+  useEffect(() => {
+    if (createPrefill) setAdding(true);
+  }, [createPrefill?.connectionId, createPrefill?.capabilityId, createPrefill]);
   const [selected, setSelected] = useState<{
     id: string;
     mode: 'edit' | 'feeds' | 'delete';
   } | null>(null);
   const current = list.data?.subscriptions.find((s) => s.id === selected?.id);
+  const closeCreate = () => {
+    setAdding(false);
+    if (createPrefill) onClearCreatePrefill?.();
+  };
   return (
     <section>
       <div className="section-head">
         <div className="help-heading">
           <h1>订阅</h1>
           <HelpTip label="订阅说明">
-            选择已接入的连接，生成供 RSS
+            选择已接入的连接及声明可订阅的能力，生成供 RSS / Atom
             阅读器使用的链接。暂停只停止更新，关闭对外访问可停止所有 Feed 链接。
           </HelpTip>
         </div>
         <button
+          type="button"
           className="primary"
           onClick={() => {
             setAdding(true);
@@ -87,10 +102,17 @@ export function SubscriptionsPage() {
       {list.data?.subscriptions.length === 0 && (
         <div className="card">
           <p className="muted">暂无订阅</p>
-          <button onClick={() => setAdding(true)}>选择连接，创建订阅</button>
+          <button type="button" onClick={() => setAdding(true)}>选择连接，创建订阅</button>
         </div>
       )}
-      {adding && <CreateSubscriptionDialog onClose={() => setAdding(false)} />}
+      {adding && (
+        <CreateSubscriptionDialog
+          key={`${createPrefill?.connectionId ?? ''}:${createPrefill?.capabilityId ?? ''}`}
+          onClose={closeCreate}
+          {...(createPrefill?.connectionId ? { initialConnectionId: createPrefill.connectionId } : {})}
+          {...(createPrefill?.capabilityId ? { initialCapabilityId: createPrefill.capabilityId } : {})}
+        />
+      )}
       {selected && current && (
         <SubscriptionDialog
           key={`${current.id}:${selected.mode}`}
@@ -200,9 +222,12 @@ function SubscriptionCard({
 function SourceStatus({ source }: { source: NonNullable<NonNullable<Subscription['synchronization']>['sources']>[number] }) {
   const { connections, catalog } = useSubscriptionCatalog();
   const connection = connections.data?.connections.find(c => c.id === source.connection_id);
-  const properties = catalog.data?.connectors.find(d => d.id === source.connector_id)?.config['properties'] as Record<string, { 'x-enum-labels'?: Record<string, string> }> | undefined;
+  const definition = catalog.data?.connectors.find(d => d.id === source.connector_id);
+  const op = definition?.operations.find(entry => entry.id === source.operation);
+  const schema = operationInputSchema(definition, source.operation);
+  const properties = schema?.['properties'] as Record<string, { 'x-enum-labels'?: Record<string, string> }> | undefined;
   const options = Object.entries(source.options ?? {}).map(([key,value]) => properties?.[key]?.['x-enum-labels']?.[value] ?? value).join(' · ');
-  return <div className="subscription-source-result small"><div className="gateway-subscription"><span>{connection?.label ?? '连接已删除'} · {source.operation}{options ? ` · ${options}` : ''}</span><span className="muted">{source.error === 'RISK_CONTROL_DETECTED' ? '需要安全验证' : syncState[source.state] ?? source.state}</span></div>{source.error && <SubscriptionSyncError code={source.error} connectionId={connection?.id} />}</div>;
+  return <div className="subscription-source-result small"><div className="gateway-subscription"><span>{connection?.label ?? '连接已删除'} · {op?.title ?? source.operation}{options ? ` · ${options}` : ''}</span><span className="muted">{source.error === 'RISK_CONTROL_DETECTED' ? '需要安全验证' : syncState[source.state] ?? source.state}</span></div>{source.error && <SubscriptionSyncError code={source.error} connectionId={connection?.id} />}</div>;
 }
 function SubscriptionDialog({
   subscription: s,
@@ -265,8 +290,10 @@ function SubscriptionForm({
   const [sources, setSources] = useState<SourceSelection[] | null>(null);
   const editableSources = sources ?? (detail.data.sources ?? []).map(source => {
     const definition = catalog.data?.connectors.find(d => d.id === source.connector_id);
-    return { ...source, values: definition ? initialFields(inputFields(definition.config), source.config) : {} };
+    const schema = operationInputSchema(definition, source.operation);
+    return { ...source, values: schema ? initialFields(inputFields(schema), source.config) : {} };
   });
+  const minSeconds = minIntervalSecondsForSources(editableSources, catalog.data?.connectors ?? []);
   const [tokenLabel, setTokenLabel] = useState('我的阅读器');
   const [issued, setIssued] = useState<{ id: string; token: string } | null>(
     null,
@@ -357,40 +384,43 @@ function SubscriptionForm({
             save.mutate();
           }}
         >
-          <label>
+          <label htmlFor={`${formId}-label`}>
             名称
             <input
+              id={`${formId}-label`}
+              name="label"
               required
               value={label}
               onChange={(e) => setLabel(e.target.value)}
             />
           </label>
           <div className="subscription-form-row">
-            <label>
+            <label htmlFor={`${formId}-contains`}>
               关键词
               <input
+                id={`${formId}-contains`}
+                name="contains"
                 value={contains}
                 onChange={(e) => setContains(e.target.value)}
               />
             </label>
-            <label>
+            <label htmlFor={`${formId}-author`}>
               作者
               <input
+                id={`${formId}-author`}
+                name="author"
                 value={author}
                 onChange={(e) => setAuthor(e.target.value)}
               />
             </label>
           </div>
-          <label>
-            同步间隔（秒）
-            <input
-              type="number"
-              min="1"
-              required
-              value={interval}
-              onChange={(e) => setInterval(e.target.value)}
-            />
-          </label>
+          <SyncIntervalField
+            inputId={`${formId}-interval`}
+            value={interval}
+            onChange={setInterval}
+            minSeconds={minSeconds}
+            disabled={save.isPending}
+          />
           <SubscriptionSourcesEditor sources={editableSources} onChange={setSources} />
           <button type="button" disabled={delegation.isPending} onClick={() => delegation.mutate()}>
             {s.synchronization?.delegated ? '停止持续同步授权' : '重新授权同步'}
@@ -431,9 +461,11 @@ function SubscriptionForm({
               credential.mutate();
             }}
           >
-            <label>
+            <label htmlFor={`${formId}-token-label`}>
               链接名称
               <input
+                id={`${formId}-token-label`}
+                name="token_label"
                 required
                 maxLength={100}
                 value={tokenLabel}
@@ -448,9 +480,11 @@ function SubscriptionForm({
                 完整链接仅显示一次，请复制到阅读器中。
               </p>
               {['rss', 'atom'].map((format) => (
-                <label key={format}>
+                <label key={format} htmlFor={`${formId}-feed-${format}`}>
                   {format.toUpperCase()}
                   <input
+                    id={`${formId}-feed-${format}`}
+                    name={`feed_${format}`}
                     readOnly
                     value={`${location.origin}/feeds/${issued.token}/${format}`}
                     onFocus={(e) => e.target.select()}
@@ -551,6 +585,7 @@ function SubscriptionGrantCard({
   rights: string[];
 }) {
   const qc = useQueryClient();
+  const formId = useId();
   const [editing, setEditing] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
@@ -595,8 +630,10 @@ function SubscriptionGrantCard({
         >
           <div className="subscription-rights">
             {Object.entries(labels).map(([right, label]) => (
-              <label key={right}>
+              <label key={right} htmlFor={`${formId}-right-${right}`}>
                 <input
+                  id={`${formId}-right-${right}`}
+                  name={`right_${right}`}
                   type="checkbox"
                   checked={picked.includes(right)}
                   onChange={(e) =>

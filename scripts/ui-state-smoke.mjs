@@ -46,7 +46,7 @@ const newApiUser = { ...connection, id: 'ui-newapi-user', connector_id: 'newapi'
   config: { role: 'user', base_url: 'https://user.example.invalid' }, capability_states: { 'account.balance': { status: 'supported' } } };
 const newApiAdmin = { ...newApiUser, id: 'ui-newapi-admin', label: '管理中转站', config: { role: 'admin', base_url: 'https://admin.example.invalid' },
   capability_states: { 'account.balance': { status: 'supported' }, 'channel.list': { status: 'supported' }, 'channel.balance': { status: 'supported' } } };
-const balanceCapability = { ...capability, id: 'account.balance', title: '账户余额', description: '读取当前账户余额。', transport: 'http', input: {}, long_running: false,
+const balanceCapability = { ...capability, id: 'account.balance', title: '账户余额', description: '读取当前账户余额。', transport: 'http', input: { type: 'object', properties: {}, additionalProperties: false }, long_running: false,
   output: { type: 'object', properties: { quota: { type: 'number', title: '可用额度' }, username: { type: 'string', title: '用户名' }, email: { type: ['string', 'null'], title: '电子邮箱' } } } };
 const channelCapability = { ...balanceCapability, id: 'channel.list', title: '渠道列表', description: '读取管理员可见渠道。' };
 const channelDetailCapability = { ...channelCapability, id: 'channel.balance', title: '渠道读数', input: { type: 'object', properties: { channel_id: { type: 'integer', title: '渠道编号' } } } };
@@ -87,13 +87,24 @@ let mode = 'populated', revision = 1, stage = 'start', releaseOverview;
 let vite, browser, context, page, origin;
 
 function overview() {
-  return { connections: mode === 'empty' ? [] : [connection,
+  const activeConns = mode === 'empty' || mode === 'empty-no-plugins' ? [] : [connection,
     newApiUser,
     { ...connection, id: 'ui-zhihu', connector_id: 'zhihu', label: revision === 1 ? '知乎 · 待授权' : '知乎 · 已恢复',
       health: { status: revision === 1 ? 'needs_auth' : 'healthy' },
-      capability_states: { 'feed.list': { status: revision === 1 ? 'needs_auth' : 'supported' } } }],
-  tasks: mode === 'empty' ? [] : [task], pending_proposals: 0,
-  alerts: mode === 'empty' ? [] : [{ at, action: 'monitor.checked', target: '余额监控' }], actions_enabled: false };
+      capability_states: { 'feed.list': { status: revision === 1 ? 'needs_auth' : 'supported' } } }];
+  return {
+    connections: activeConns,
+    tasks: mode === 'empty' || mode === 'empty-no-plugins' ? [] : [task],
+    pending_proposals: 0,
+    running_tasks: 0,
+    actions_enabled: false,
+    counts: {
+      connections: activeConns.length,
+      plugins: mode === 'empty-no-plugins' ? 0 : 1,
+      active_clients: 0,
+      subscriptions: 0,
+    },
+  };
 }
 function fixture(url, method, body) {
   const path = url.pathname;
@@ -152,6 +163,9 @@ function fixture(url, method, body) {
     if (connectorId === 'meter_fixture') return { capabilities: [meterCapability] };
     return { capabilities: [capability] };
   }
+  if (path === '/admin/plugins') return { plugins: mode === 'empty-no-plugins' ? [] : [{ id: 'owngate/bilibili', name: '哔哩哔哩', enabled: true }] };
+  if (path === '/admin/clients') return { clients: [] };
+  if (path === '/admin/subscriptions') return { subscriptions: [] };
   if (path.endsWith('/credentials')) return { fields: [] };
   if (path === '/admin/tasks') return { tasks: [task] };
   if (path === `/admin/tasks/${task.id}`) return task;
@@ -273,18 +287,17 @@ async function runComparison(selected = resourceConnection, { expectFailure = fa
 }
 async function readyOverview() {
   await main().getByRole('heading', { name: '概览', exact: true }).waitFor();
-  await main().getByText(connection.label, { exact: true }).waitFor();
+  await main().getByText(connection.label, { exact: true }).first().waitFor();
   await main().locator('time[datetime]').first().waitFor();
 }
 async function navigationIcons(navigation, shell, name) {
   const destinations = [
-    ['概览', 'overview'], ['任务', 'tasks'],
-    ['连接', 'connections'], ['扩展', 'extensions'], ['监控通知', 'monitors'],
-    ['提案', 'proposals'], ['客户端', 'clients'], ['MCP 工具', 'mcp-tools'],
-    ['审计记录', 'audit'], ['设置', 'settings'],
+    ['概览', 'overview'], ['连接', 'connections'], ['订阅', 'subscriptions'], ['插件', 'plugins'],
+    ['客户端', 'clients'], ['操作审批', 'proposals'], ['审计记录', 'audit'],
+    ['运行任务', 'tasks'], ['设置', 'settings'],
   ];
   assert.deepEqual(await navigation.getByRole('link').allTextContents(), destinations.map(([label]) => label), `${name}: navigation labels and order match the focused destinations`);
-  assert.deepEqual(await navigation.locator('.nav-group').filter({ hasText: '常用' }).getByRole('link').allTextContents(), ['概览', '任务'], `${name}: common navigation contains overview and tasks`);
+  assert.deepEqual(await navigation.locator('.nav-group').filter({ hasText: '工作台' }).getByRole('link').allTextContents(), ['概览', '连接', '订阅', '插件'], `${name}: workspace navigation contains overview, connections, subscriptions and plugins`);
   assert.equal(await navigation.getByRole('link', { name: '信息流', exact: true }).count(), 0, `${name}: platform content stays inside its connection`);
   for (const [label, iconName] of destinations) {
     const link = navigation.getByRole('link', { name: label, exact: true });
@@ -370,15 +383,15 @@ try {
         const scheme = await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
         assert(scheme.includes(colorScheme), `${colorScheme} theme must reach native controls`);
         assert(await main().getByRole('link', { name: '管理连接', exact: true }).isVisible());
-        assert.equal(await main().getByRole('button', { name: '停止全部写操作', exact: true }).isVisible(), false,
+        assert.equal(await main().getByRole('button', { name: '停止全部外部操作', exact: true }).isVisible(), false,
           'emergency controls must remain collapsed until requested');
         if (width > 900) {
           assert.equal(await menu().isVisible(), false);
           const navigation = page.locator('aside.sidebar:visible .nav');
-          assert.equal(await navigation.getByRole('link').count(), 10);
+          assert.equal(await navigation.getByRole('link').count(), 9);
           assert.equal(await navigation.getByRole('link', { name: 'New API', exact: true }).count(), 0, 'a connection type must not be a top-level destination');
-          const accessGroup = navigation.locator('.nav-group').filter({ hasText: '接入' });
-          assert.deepEqual(await accessGroup.getByRole('link').allTextContents(), ['连接', '扩展']);
+          const securityGroup = navigation.locator('.nav-group').filter({ hasText: '访问与安全' });
+          assert.deepEqual(await securityGroup.getByRole('link').allTextContents(), ['客户端', '操作审批', '审计记录']);
           assert.equal(await navigation.getByRole('link', { name: '审计记录', exact: true }).count(), 1);
           await navigationIcons(navigation, page.locator('aside.sidebar:visible'), `${colorScheme} ${width}px desktop`);
           const size = await navigation.evaluate(element => ({ width: element.clientWidth, scroll: element.scrollWidth }));
@@ -386,7 +399,7 @@ try {
         } else {
           assert(await menu().isVisible());
           await menu().click(); await drawer().waitFor();
-          assert.equal(await drawer().locator('.nav').getByRole('link').count(), 10);
+          assert.equal(await drawer().locator('.nav').getByRole('link').count(), 9);
           assert.equal(await drawer().locator('.nav').getByRole('link', { name: 'New API', exact: true }).count(), 0);
           await navigationIcons(drawer().locator('.nav'), drawer(), `${colorScheme} ${width}px drawer`);
           const current = drawer().locator('.nav a[aria-current="page"]');
@@ -445,14 +458,14 @@ try {
     assert.equal(new URL(page.url()).pathname, '/connections');
     await page.goForward(); await main().getByRole('heading', { name: connection.label, exact: true }).waitFor();
     assert.equal(await main().getByRole('link', { name: '账户与渠道', exact: true }).count(), 0, 'other connection types must not advertise New API tools');
-    await navigate('任务', '任务');
+    await navigate('运行任务', '运行任务');
     await main().getByRole('link', { name: '查看结果与过程', exact: true }).click();
     await page.waitForURL(`**/tasks/${task.id}`);
     await main().getByRole('heading', { name: '任务详情', exact: true }).waitFor();
     await page.reload();
     await main().getByRole('heading', { name: '任务详情', exact: true }).waitFor();
     assert.equal(new URL(page.url()).pathname, `/tasks/${task.id}`);
-    await page.goBack(); await main().getByRole('heading', { name: '任务', exact: true }).waitFor();
+    await page.goBack(); await main().getByRole('heading', { name: '运行任务', exact: true }).waitFor();
     assert.equal(new URL(page.url()).pathname, '/tasks');
     await page.goForward(); await main().getByRole('heading', { name: '任务详情', exact: true }).waitFor();
     const copied = await context.newPage();
@@ -479,16 +492,16 @@ try {
 
   await check('removed routes show recovery guidance without requesting an aggregate feed or changing history', async () => {
     const feedRequestsBefore = report.requests.filter(request => request.path === '/admin/feed').length;
-    for (const path of ['/feed?removed=1#old-content', '/new-api', `/connections/${newApiAdmin.id}/new-api`]) {
+    for (const path of ['/feed?removed=1#old-content', '/extensions', '/monitors', '/new-api', `/connections/${newApiAdmin.id}/new-api`]) {
       await page.goto(`${origin}/tasks`);
-      await main().getByRole('heading', { name: '任务', exact: true }).waitFor();
+      await main().getByRole('heading', { name: '运行任务', exact: true }).waitFor();
       await page.goto(`${origin}${path}`);
       await main().getByRole('heading', { name: '找不到页面', exact: true }).waitFor();
       assert.equal(new URL(page.url()).pathname, path.split('?')[0]);
       await page.reload();
       await main().getByRole('heading', { name: '找不到页面', exact: true }).waitFor();
       await page.goBack();
-      await main().getByRole('heading', { name: '任务', exact: true }).waitFor();
+      await main().getByRole('heading', { name: '运行任务', exact: true }).waitFor();
       assert.equal(new URL(page.url()).pathname, '/tasks');
       await page.goForward();
       await main().getByRole('heading', { name: '找不到页面', exact: true }).waitFor();
@@ -510,15 +523,11 @@ try {
       assert.equal(await main().getByRole('button', { name: /切换.*角色|管理员|普通用户/ }).count(), 0, 'the UI must not invent role-specific actions');
       const navigation = page.locator('aside.sidebar:visible .nav');
       assert.equal(await navigation.getByRole('link', { name: '连接', exact: true }).getAttribute('aria-current'), 'page');
-      const before = mutationCount();
+      const response = page.waitForResponse(item => new URL(item.url()).pathname === '/admin/invoke' && item.request().method() === 'POST');
       await main().locator('[data-capability-id="account.balance"] .capability-open').click();
       const dialog = page.getByRole('dialog', { name: '账户余额', exact: true });
       const workspace = dialog.locator('[data-capability-workspace="account.balance"]');
       await workspace.waitFor();
-      assert.equal(mutationCount(), before, 'opening an ordinary query must not invoke or verify it');
-      assert.equal(await workspace.getByRole('group', { name: '查询结果', exact: true }).count(), 0);
-      const response = page.waitForResponse(item => new URL(item.url()).pathname === '/admin/invoke' && item.request().method() === 'POST');
-      await workspace.getByRole('button', { name: '试一下', exact: true }).click();
       assert.equal((await response).status(), 200);
       const summary = workspace.getByRole('group', { name: '查询结果', exact: true });
       await summary.getByRole('definition').filter({ hasText: 'USD' }).waitFor();
@@ -551,151 +560,16 @@ try {
     newApiDeclaration = true;
   });
 
-  await check('declared comparison entries follow filtered read capabilities and metadata instead of connector IDs or role controls', async () => {
-    await visitConnection(newApiUser);
-    assert.equal(await main().getByRole('button', { name: newApiView.title, exact: true }).count(), 0, 'an ordinary connection lacks the source and detail capabilities required by the view');
-    assert.equal(await main().getByRole('button', { name: /管理员|普通用户|切换.*角色/ }).count(), 0);
-    await visitConnection(newApiAdmin);
-    await main().getByRole('button', { name: newApiView.title, exact: true }).waitFor();
-    const before = mutationCount();
-    await openComparison(newApiAdmin, newApiView, newApiView.title);
-    await screenshot('dark-declared-admin-comparison-1280');
-    await closeComparison(newApiView.title);
-    assert.equal(mutationCount(), before);
-    await visitConnection(resourceConnection);
-    await main().getByRole('button', { name: resourceTitle, exact: true }).waitFor();
-    assert.equal(Object.hasOwn(resourceConnection.config, 'role'), false, 'the custom connector intentionally has no role setting');
-    await screenshot('dark-custom-connection-entry-1280');
-    for (const gate of ['disabled', 'unsupported', 'action', 'detail-action', 'missing-detail']) {
-      resourceGate = gate;
-      resourceConnection.capability_states['inventory.scan'] = { status: ['disabled', 'unsupported'].includes(gate) ? gate : 'supported' };
-      await page.reload(); await main().locator('[data-capability-id="inventory.scan"]').waitFor();
-      assert.equal(await main().getByRole('button', { name: resourceTitle, exact: true }).count(), 0, `${gate}: nonexecutable or absent source/detail capabilities must suppress the comparison entry`);
-    }
-    resourceGate = 'supported'; resourceConnection.capability_states['inventory.scan'] = { status: 'supported' };
-    resourceTitle = '声明修改后的读数核对';
-    await page.reload(); await main().getByRole('button', { name: resourceTitle, exact: true }).waitFor();
-    assert.equal(await main().getByRole('button', { name: resourceView.title, exact: true }).count(), 0);
-    await openComparison(resourceConnection); await closeComparison();
-    resourceDeclaration = false;
-    await page.reload(); await main().locator('[data-capability-id="inventory.scan"]').waitFor();
-    assert.equal(await main().getByRole('button', { name: resourceTitle, exact: true }).count(), 0, 'removing a declaration removes its entry');
-    resourceDeclaration = true; resourceTitle = resourceView.title;
-    await page.reload(); await main().getByRole('button', { name: resourceTitle, exact: true }).waitFor();
-    assert.equal(mutationCount(), before, 'metadata, declaration changes and opening a view must not execute any capability');
-  });
-
-  await check('custom comparison fields, units and partial failures render inside a generic modal without preverification', async () => {
-    await openComparison(resourceConnection);
-    assert.equal(await comparisonWorkspace().getByLabel('库区标记', { exact: true }).inputValue(), '北库');
-    assert.equal(await comparisonWorkspace().getByLabel('采样条数', { exact: true }).inputValue(), '3');
-    assert.equal(await comparisonWorkspace().getByLabel('页码', { exact: true }).count(), 0, 'source parameters must not be a fixed pagination form');
-    await fillResourceParameters();
-    const before = mutationCount();
-    await runComparison();
-    assert.equal(mutationCount(), before + 1, 'comparison must call only the generic run endpoint once');
-    await comparisonRow('entry-a').getByText('北区冷却系统', { exact: false }).waitFor();
-    await comparisonRow('entry-a').getByText('尚未关联对照连接', { exact: false }).waitFor();
-    await comparisonRow('entry-b').getByText('两端单位不同，保留各自读数', { exact: false }).waitFor();
-    await comparisonRow('entry-c').getByText('对照查询失败，保留其他项目结果', { exact: false }).waitFor();
-    assert.match(await comparisonRow('entry-a').innerText(), /18\s*kWh/);
-    assert.equal(await comparisonRow('entry-a').getByRole('combobox', { name: '对照连接', exact: true }).locator(`option[value="${meterConnection.id}"]`).count(), 1);
-    assert.equal(await comparisonRow('entry-a').getByRole('combobox', { name: '对照连接', exact: true }).locator(`option[value="${newApiUser.id}"]`).count(), 0, 'target options must expose the declared target capability');
-    assert.equal(report.requests.filter(item => item.path.endsWith('/verify') || item.path.startsWith('/admin/newapi/')).length, 0);
-    await screenshot('dark-custom-comparison-partial-1280');
-  });
-
-  await check('mapping failures retain their draft, saves and removal use generic endpoints, and matching units expose the difference', async () => {
-    const row = comparisonRow('entry-a'), target = row.getByRole('combobox', { name: '对照连接', exact: true });
-    const path = `/admin/connections/${resourceConnection.id}/views/${resourceView.id}/links/entry-a`;
-    await target.selectOption(meterConnection.id);
-    rejectMapping = true;
-    let response = page.waitForResponse(item => new URL(item.url()).pathname === path && item.request().method() === 'PUT');
-    await row.getByRole('button', { name: '保存映射', exact: true }).click();
-    assert.equal((await response).status(), 503);
-    await row.getByRole('alert').filter({ hasText: '本地夹具拒绝保存映射' }).waitFor();
-    assert.equal(await target.inputValue(), meterConnection.id);
-    assert.equal(comparisonLinks.some(link => link.connection_id === resourceConnection.id && link.item_id === 'entry-a'), false);
-    await screenshot('dark-custom-comparison-mapping-failed-1280');
-    rejectMapping = false;
-    response = page.waitForResponse(item => new URL(item.url()).pathname === path && item.request().method() === 'PUT');
-    await row.getByRole('button', { name: '保存映射', exact: true }).click();
-    assert.equal((await response).status(), 200);
-    await eventually(() => comparisonLinks.some(link => link.connection_id === resourceConnection.id && link.item_id === 'entry-a'), 'the exact source/view/item mapping is saved');
-    await comparisonWorkspace().getByRole('status').filter({ hasText: /映射/ }).waitFor();
-    await runComparison();
-    await comparisonRow('entry-a').getByText('同为 kWh，可比较读数；采样时间不同。', { exact: false }).waitFor();
-    assert.match(await comparisonRow('entry-a').innerText(), /5\s*kWh/);
-    assert.match(await comparisonRow('entry-b').innerText(), /两端单位不同/);
-    assert.match(await comparisonRow('entry-c').innerText(), /对照查询失败/);
-    await screenshot('dark-custom-comparison-mapped-1280');
-    await comparisonRow('entry-a').getByRole('combobox', { name: '对照连接', exact: true }).selectOption('');
-    response = page.waitForResponse(item => new URL(item.url()).pathname === path && item.request().method() === 'DELETE');
-    await comparisonRow('entry-a').getByRole('button', { name: '保存映射', exact: true }).click();
-    assert.equal((await response).status(), 200);
-    await comparisonWorkspace().getByRole('status').filter({ hasText: /映射/ }).waitFor();
-    assert.equal(comparisonLinks.some(link => link.connection_id === resourceConnection.id && link.item_id === 'entry-a'), false);
-    await runComparison(); await comparisonRow('entry-a').getByText('尚未关联对照连接', { exact: false }).waitFor();
-    rejectComparison = true; await runComparison(resourceConnection, { expectFailure: true });
-    await screenshot('dark-custom-comparison-run-failed-1280');
-    rejectComparison = false; await runComparison();
-  });
-
-  await check('comparison dialogs and result rows fit desktop and narrow viewports in both themes without changing the connection URL', async () => {
-    for (const colorScheme of ['light', 'dark']) {
-      await emulateTheme(colorScheme);
-      for (const width of [1280, 1920, 390, 320]) {
-        await page.setViewportSize({ width, height: width >= 1280 ? 1000 : 844 });
-        await page.locator('dialog[open] .page-dialog-content').evaluate(element => element.scrollTo({ top: 0, left: 0, behavior: 'instant' }));
-        await noOverflow(`${colorScheme} ${width}px custom comparison`);
-        assert.equal(new URL(page.url()).pathname, `/connections/${resourceConnection.id}`);
-        if (width !== 320) await screenshot(`${colorScheme}-custom-comparison-${width}`);
-      }
-    }
-    await closeComparison();
-    await page.setViewportSize({ width: 1280, height: 1000 });
-  });
-
-  await check('comparison results, mapping caches and late responses stay with their connection', async () => {
-    await openComparison(resourceConnection); await fillResourceParameters();
-    await comparisonRow('entry-a').getByRole('combobox', { name: '对照连接', exact: true }).selectOption(meterConnection.id);
-    await comparisonRow('entry-a').getByRole('button', { name: '保存映射', exact: true }).click();
-    await comparisonWorkspace().getByRole('status').filter({ hasText: /映射/ }).waitFor();
-    await runComparison();
-    await comparisonRow('entry-a').getByText('同为 kWh，可比较读数；采样时间不同。', { exact: false }).waitFor();
-    assert.equal(comparisonLinks.filter(link => link.connection_id === resourceConnection.id && link.item_id === 'entry-a').length, 1, 'the first connection must have a real saved fixture mapping before testing isolation');
-    function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
-    const pending = { connectionId: resourceConnection.id, arrived: deferred(), release: deferred() };
-    heldComparison = pending;
-    await comparisonWorkspace().getByRole('button', { name: '读取并比较', exact: true }).click();
-    let pendingTimer;
-    try { await Promise.race([pending.arrived.promise, new Promise((_, reject) => { pendingTimer = setTimeout(() => reject(new Error('Timed out: held comparison request arrives')), 7000); })]); }
-    finally { clearTimeout(pendingTimer); }
-    await closeComparison();
-    await visitConnection(otherResourceConnection);
-    await openComparison(otherResourceConnection);
-    assert.equal(await comparisonWorkspace().locator('[data-comparison-item-id]').count(), 0, 'another connection must not inherit previous result rows');
-    pending.release.resolve();
-    await eventually(() => heldComparison === undefined, 'the late response is released');
-    assert.equal(await comparisonWorkspace().getByText('北区冷却系统', { exact: false }).count(), 0);
-    assert.equal(await comparisonWorkspace().getByLabel('库区标记', { exact: true }).inputValue(), '北库', 'another connection starts with declared parameter defaults');
-    await fillResourceParameters(); await runComparison(otherResourceConnection);
-    await comparisonRow('entry-a').getByText('南区冷却系统', { exact: false }).waitFor();
-    assert.equal(await comparisonWorkspace().getByText('北区冷却系统', { exact: false }).count(), 0);
-    assert.equal(await comparisonRow('entry-a').getByRole('combobox', { name: '对照连接', exact: true }).inputValue(), '');
-    await closeComparison();
-  });
-
   await check('connection URLs preserve history and copied links without querying automatically', async () => {
     const before = mutationCount();
     for (const selected of [newApiUser, newApiAdmin, connection]) {
-      await page.goto(`${origin}/tasks`); await main().getByRole('heading', { name: '任务', exact: true }).waitFor();
+      await page.goto(`${origin}/tasks`); await main().getByRole('heading', { name: '运行任务', exact: true }).waitFor();
       await page.goto(`${origin}/connections/${selected.id}`);
       await page.waitForURL(`**/connections/${selected.id}`);
       await main().getByRole('heading', { name: selected.label, exact: true }).waitFor();
       assert.equal(await page.locator('dialog[open]').count(), 0);
       await page.reload(); await main().getByRole('heading', { name: selected.label, exact: true }).waitFor();
-      await page.goBack(); await main().getByRole('heading', { name: '任务', exact: true }).waitFor();
+      await page.goBack(); await main().getByRole('heading', { name: '运行任务', exact: true }).waitFor();
       assert.equal(new URL(page.url()).pathname, '/tasks');
       await page.goForward(); await main().getByRole('heading', { name: selected.label, exact: true }).waitFor();
       assert.equal(new URL(page.url()).pathname, `/connections/${selected.id}`);
@@ -712,10 +586,10 @@ try {
     await main().getByText('连接不存在', { exact: true }).waitFor();
     await main().getByRole('button', { name: '返回', exact: true }).click();
     await main().getByRole('heading', { name: '连接', exact: true }).waitFor();
-    await page.goto(`${origin}/tasks`); await main().getByRole('heading', { name: '任务', exact: true }).waitFor();
+    await page.goto(`${origin}/tasks`); await main().getByRole('heading', { name: '运行任务', exact: true }).waitFor();
     await page.goto(`${origin}/connections`);
     await page.waitForURL('**/connections'); await main().getByRole('heading', { name: '连接', exact: true }).waitFor();
-    await page.goBack(); await main().getByRole('heading', { name: '任务', exact: true }).waitFor();
+    await page.goBack(); await main().getByRole('heading', { name: '运行任务', exact: true }).waitFor();
     assert.equal(new URL(page.url()).pathname, '/tasks', 'Back must restore the previous canonical page');
     assert.equal(mutationCount(), before, 'navigation must not execute a comparison or capability');
     assert.equal(report.requests.filter(item => item.path.endsWith('/verify') || item.path.startsWith('/admin/newapi/')).length, 0);
@@ -740,17 +614,23 @@ try {
     await readyOverview();
   });
 
-  await check('empty overview provides an add-connection action and explicit task/monitor states', async () => {
+  await check('empty overview provides an add-connection action and explicit task state', async () => {
     mode = 'empty';
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(origin);
     await main().getByText('还没有连接', { exact: true }).waitFor();
     await main().getByText('暂无任务', { exact: true }).waitFor();
-    await main().getByText('暂无监控记录', { exact: true }).waitFor();
+    assert.equal(await main().getByRole('heading', { name: '最近监控', exact: true }).count(), 0);
     assert(await main().getByRole('link', { name: '添加连接', exact: true }).isVisible());
     assert(!((await main().innerText()).includes('…')), 'a resolved empty state must not show loading values');
     await noOverflow('dark 390px empty overview');
     await screenshot('dark-overview-empty');
+    mode = 'empty-no-plugins';
+    await page.goto(origin);
+    await main().getByText('尚未安装平台插件', { exact: true }).waitFor();
+    assert(await main().getByRole('link', { name: '前往插件市场安装第一个平台插件', exact: true }).isVisible());
+    await noOverflow('dark 390px zero-plugin overview');
+    await screenshot('dark-overview-zero-plugins');
   });
 
   await check('refresh failures retain data and last-success timestamp, then recover without a reload', async () => {
@@ -765,7 +645,7 @@ try {
     if (await refresh.isVisible()) await refresh.click();
     await main().getByRole('alert').filter({ hasText: '刷新失败，显示上次数据。' }).waitFor({ timeout: 15_000 });
     assert.equal(await updated.getAttribute('datetime'), previous, 'failed refresh must keep the previous successful update time');
-    assert(await main().getByText(connection.label, { exact: true }).isVisible());
+    assert(await main().getByText(connection.label, { exact: true }).first().isVisible());
     assert(await main().getByText('知乎 · 待授权', { exact: true }).isVisible());
     assert.equal(await main().getByText('概览加载失败', { exact: true }).count(), 0, 'a refresh failure must retain the overview');
     await screenshot('dark-overview-stale');

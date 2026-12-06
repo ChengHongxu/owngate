@@ -13,10 +13,10 @@ export const vaultContext = {
   totp: (id: string): VaultContext => ['totp', id, 'secret'],
   cache: (id: string): VaultContext => ['cache', id, 'result'],
   task: (id: string, field: 'input' | 'result'): VaultContext => ['task', id, field],
+  taskAttempt: (id: string, attempt: number): VaultContext => ['task-attempt', id, String(attempt)],
   action: (id: string, field: 'input' | 'result'): VaultContext => ['action', id, field],
-  notification: (id: string): VaultContext => ['notification', id, 'config'],
-  notificationPassword: (id: string): VaultContext => ['notification', id, 'pass'],
-  monitor: (id: string, field: 'config' | 'state'): VaultContext => ['monitor', id, field],
+  batchAction: (id: string, field: 'items' | 'results'): VaultContext => ['batch-action', id, field],
+  deviceCredential: (id: string, field: string): VaultContext => ['device-cred', id, field],
   keyCheck: (): VaultContext => ['vault', 'primary', 'key_check'],
 };
 

@@ -4,7 +4,8 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { ok, type ResultEnvelope, type Dispatcher } from '@owngate/core';
+import { ok, type Capability, type ResultEnvelope, type Dispatcher } from '@owngate/core';
+import { loadManifest } from '@owngate/connector-runtime';
 import { buildServer } from '../src/main.js';
 import { adminWithStepUp, tempDbPath } from './helpers/admin.js';
 import type { AdminSession } from './helpers/admin.js';
@@ -32,7 +33,16 @@ function cap(id: string, kind: 'query' | 'action' = 'query') {
   };
 }
 
-const CAPS = [cap('a.one'), cap('a.two'), cap('a.write', 'action')];
+const execution: NonNullable<Capability['execution']> = {
+  mode: 'durable', domain: 'query', interaction: 'request', effect: 'read', idempotency: 'none',
+  cancel: 'local', concurrency: 'connection', runtime: 'fixture-runtime',
+  cache: { ttl_ms: 5000, coalesce: true }, retry: { max_attempts: 3, delay_ms: 250 }, features: [],
+};
+const policyCapability = loadManifest(JSON.stringify({
+  connector: CONNECTOR, version: '1.0.0', title: 'Listing fixture', access: 'official_api',
+  capabilities: [{ id: 'a.two', title: 'Policy read', kind: 'query', effect: 'read', approval: 'policy', request: { method: 'GET', path: '/items' } }],
+})).capabilities['a.two']!;
+const CAPS = [{ ...cap('a.one'), execution }, policyCapability, cap('a.write', 'action')];
 // Listing tests isolate the upstream; the HTTP-manifest acceptance suite uses a real local server.
 const dispatcher: Dispatcher = { dispatch: async (conn, capability) => ok({ message: 'fixture' }, {
   connection_id: conn.id, connection_label: conn.label, capability_id: capability.id, support: { status: 'supported' },
@@ -113,6 +123,7 @@ async function mcpListConnections(app: FastifyInstance, token: string): Promise<
 
 describe('client-token listing', () => {
   let app: FastifyInstance;
+  let registry: Awaited<ReturnType<typeof buildServer>>['connectorRegistry'];
   let cleanupDb: () => void;
   let admin: AdminSession;
   let connA: string;
@@ -125,7 +136,9 @@ describe('client-token listing', () => {
   beforeAll(async () => {
     const db = tempDbPath();
     cleanupDb = db.cleanup;
-    app = (await buildServer({ dbPath: db.path, dispatcher })).app;
+    const server = await buildServer({ dbPath: db.path, dispatcher });
+    app = server.app;
+    registry = server.connectorRegistry;
     admin = await adminWithStepUp(app);
     await registerCaps(app, admin);
     connA = await createConnection(app, admin, 'A');
@@ -172,6 +185,11 @@ describe('client-token listing', () => {
     const body = res.json() as { connection_id: string; capabilities: { id: string }[] };
     expect(body.connection_id).toBe(connA);
     expect(body.capabilities.map((c) => c.id).sort()).toEqual(['a.one', 'a.write']);
+    expect(body.capabilities.find(c => c.id === 'a.one')).toMatchObject({ execution });
+    expect(body.capabilities.find(c => c.id === 'a.write')).not.toHaveProperty('execution');
+    const policy = await app.inject({ method: 'GET', url: `/api/connections/${connB}/capabilities`, headers: bearer(token) });
+    expect(policy.statusCode).toBe(200);
+    expect(policy.json().capabilities).toEqual([expect.objectContaining({ id: 'a.two', approval: 'policy' })]);
   });
 
   it("'*' lists every query capability but no actions", async () => {
@@ -212,6 +230,37 @@ describe('client-token listing', () => {
   it('MCP list_connections returns the same list as GET /api/connections', async () => {
     const rest = await app.inject({ method: 'GET', url: '/api/connections', headers: bearer(token) });
     expect(await mcpListConnections(app, token)).toEqual(rest.json());
+  });
+
+  it('shares connector declarations across REST and MCP without exposing configuration', async () => {
+    const compiled = registry.getManifest(CONNECTOR)!.compiled;
+    compiled.authDeclaration = { kind: 'protocol', recovery: 'manual', refresh: 'runtime' };
+    compiled.resources = [{ type: 'entry', identity: 'record.id', pagination: 'cursor' }];
+    compiled.configSchema = { type: 'object', properties: { private_setting: { default: 'not exposed' } } };
+    compiled.extensions = { 'x-private': { version: 1, data: { private: true } } };
+    try {
+      const rest = await app.inject({ method: 'GET', url: '/api/connections', headers: bearer(token) });
+      const mcpListed = await mcpListConnections(app, token) as { connections: Array<Record<string, unknown>> };
+      expect(mcpListed).toEqual({
+        connections: (rest.json().connections as Array<Record<string, unknown>>).map((item) => ({
+          ...item,
+          connector_title: expect.any(String),
+        })),
+      });
+      const connections = rest.json().connections as Array<Record<string, unknown>>;
+      expect(connections.map(value => value['id']).sort()).toEqual([connA, connB].sort());
+      for (const value of connections) {
+        expect(value).toMatchObject({ authDeclaration: compiled.authDeclaration, resources: compiled.resources });
+        for (const key of ['config', 'configSchema', 'extensions', 'auth', 'login']) expect(value).not.toHaveProperty(key);
+      }
+      const empty = await createClient(app, admin, 'no grants');
+      expect(await mcpListConnections(app, empty.token)).toEqual({ connections: [] });
+    } finally {
+      delete compiled.authDeclaration;
+      delete compiled.resources;
+      delete compiled.configSchema;
+      delete compiled.extensions;
+    }
   });
 
   it('MCP initialization refuses a revoked client with HTTP 401', async () => {
@@ -258,12 +307,15 @@ describe('state restore across a restart', () => {
           headers: bearer(client.token),
           payload: { connection_id: connId, capability_id: 'a.two', input: {}, no_cache: true },
         });
-        expect(query.statusCode).toBe(200);
-        expect((query.json() as ResultEnvelope).outcome).toBe('success');
+        expect(query.statusCode).toBe(403);
+        expect(query.json()).toMatchObject({
+          outcome: 'error', error: { code: 'APPROVAL_REQUIRED' },
+          source: { connection_id: connId, capability_id: 'a.two' },
+        });
 
         const list = await second.inject({ method: 'GET', url: '/api/connections', headers: bearer(client.token) });
         expect(list.json()).toEqual({
-          connections: [{ id: connId, connector_id: CONNECTOR, label: 'Persisted', granted: ['a.one', 'a.two'] }],
+          connections: [{ id: connId, connector_id: CONNECTOR, connector_title: CONNECTOR, label: 'Persisted', granted: ['a.one', 'a.two'] }],
         });
 
         const gone = await second.inject({

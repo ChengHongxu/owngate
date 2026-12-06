@@ -1,0 +1,38 @@
+[Unit]
+Description=OwnGate Minimalist Reverse-Tunnel Host Daemon (owngated)
+Documentation=https://github.com/owngate/owngate
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=owngated
+Group=owngated
+# Grant docker socket access only when Docker capabilities are enabled locally:
+SupplementaryGroups=docker systemd-journal
+ExecStart=/usr/local/bin/owngated run --config /etc/owngated/config.yaml
+Restart=on-failure
+RestartSec=5s
+
+# OS-level least-privilege hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths=/
+ReadWritePaths=/etc/owngated
+
+[Install]
+WantedBy=multi-user.target

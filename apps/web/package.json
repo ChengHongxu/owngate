@@ -12,6 +12,7 @@
     "clean": "rm -rf dist .vite"
   },
   "dependencies": {
+    "@owngate/connector-runtime": "workspace:*",
     "@owngate/core": "workspace:*",
     "@simplewebauthn/browser": "^13.3.0",
     "@tanstack/react-query": "^5.66.0",

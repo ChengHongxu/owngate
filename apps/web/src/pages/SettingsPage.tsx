@@ -82,6 +82,7 @@ function AccountSettings() {
 }
 
 function EditUsernameDialog({ username, onClose, onSaved }: { username: string; onClose: () => void; onSaved: (result: AccountChangeResult) => void }) {
+  const formId = useId()
   const [draft, setDraft] = useState(username)
   const [password, setPassword] = useState('')
   const [pending, setPending] = useState(false)
@@ -110,8 +111,8 @@ function EditUsernameDialog({ username, onClose, onSaved }: { username: string; 
 
   return <PageDialog title="修改登录名" onClose={onClose} dismissible={!pending}>
     <form className="form settings-account-form" onSubmit={submit} aria-busy={pending}>
-      <label>登录名<input name="username" autoComplete="username" value={draft} onChange={event => setDraft(event.target.value)} maxLength={128} required disabled={pending} /></label>
-      <label>当前密码<input type="password" name="current_password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} maxLength={1024} required disabled={pending} /></label>
+      <label htmlFor={`${formId}-username`}>登录名<input id={`${formId}-username`} type="text" name="username" autoComplete="username" value={draft} onChange={event => setDraft(event.target.value)} maxLength={128} required disabled={pending} /></label>
+      <label htmlFor={`${formId}-password`}>当前密码<input id={`${formId}-password`} type="password" name="current_password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} maxLength={1024} required disabled={pending} /></label>
       <p className="muted small">保存后需重新登录。</p>
       {error && <p className="error-text" role="alert">{error}</p>}
       <div className="card-actions"><button className="primary" type="submit" disabled={pending}>{pending ? '保存中…' : '保存登录名'}</button><button type="button" disabled={pending} onClick={onClose}>取消</button></div>
@@ -120,7 +121,8 @@ function EditUsernameDialog({ username, onClose, onSaved }: { username: string; 
 }
 
 function ChangePasswordDialog({ username, onClose, onSaved }: { username: string; onClose: () => void; onSaved: (result: AccountChangeResult) => void }) {
-  const passwordHintId = useId()
+  const formId = useId()
+  const passwordHintId = `${formId}-hint`
   const [currentPassword, setCurrentPassword] = useState('')
   const [nextPassword, setNextPassword] = useState('')
   const [confirmation, setConfirmation] = useState('')
@@ -155,11 +157,11 @@ function ChangePasswordDialog({ username, onClose, onSaved }: { username: string
 
   return <PageDialog title="修改密码" onClose={onClose} dismissible={!pending}>
     <form className="form settings-account-form" onSubmit={submit} aria-busy={pending}>
-      <input type="hidden" name="username" autoComplete="username" value={username} />
-      <label>当前密码<input type="password" name="current_password" autoComplete="current-password" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} maxLength={1024} required disabled={pending} /></label>
-      <label>新密码<input type="password" name="new_password" autoComplete="new-password" value={nextPassword} onChange={event => setNextPassword(event.target.value)} minLength={8} maxLength={1024} aria-describedby={passwordHintId} required disabled={pending} /></label>
+      <input id={`${formId}-username`} type="text" name="username" autoComplete="username" value={username} readOnly hidden tabIndex={-1} aria-hidden="true" />
+      <label htmlFor={`${formId}-current-password`}>当前密码<input id={`${formId}-current-password`} type="password" name="current_password" autoComplete="current-password" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} maxLength={1024} required disabled={pending} /></label>
+      <label htmlFor={`${formId}-new-password`}>新密码<input id={`${formId}-new-password`} type="password" name="new_password" autoComplete="new-password" value={nextPassword} onChange={event => setNextPassword(event.target.value)} minLength={8} maxLength={1024} aria-describedby={passwordHintId} required disabled={pending} /></label>
       <p className="muted small settings-password-hint" id={passwordHintId}>至少 8 个字符</p>
-      <label>确认新密码<input type="password" name="confirm_password" autoComplete="new-password" value={confirmation} onChange={event => setConfirmation(event.target.value)} minLength={8} maxLength={1024} required disabled={pending} /></label>
+      <label htmlFor={`${formId}-confirm-password`}>确认新密码<input id={`${formId}-confirm-password`} type="password" name="confirm_password" autoComplete="new-password" value={confirmation} onChange={event => setConfirmation(event.target.value)} minLength={8} maxLength={1024} required disabled={pending} /></label>
       <p className="muted small">保存后需在所有设备上重新登录。</p>
       {error && <p className="error-text" role="alert">{error}</p>}
       <div className="card-actions"><button className="primary" type="submit" disabled={pending}>{pending ? '保存中…' : '保存密码'}</button><button type="button" disabled={pending} onClick={onClose}>取消</button></div>
@@ -168,6 +170,7 @@ function ChangePasswordDialog({ username, onClose, onSaved }: { username: string
 }
 
 function AppearanceSettings() {
+  const formId = useId()
   const { preference, setPreference } = useTheme()
   const options = [
     { value: 'system', label: '跟随系统', icon: 'monitor' },
@@ -178,9 +181,9 @@ function AppearanceSettings() {
   return <section className="settings-appearance" aria-labelledby="settings-appearance-title">
     <div className="settings-section-heading"><h2 id="settings-appearance-title">主题</h2><span className="muted small">自动保存于当前浏览器</span></div>
     <fieldset className="settings-theme-options"><legend className="settings-sr-only">选择主题</legend>
-      {options.map(option => <label key={option.value} className="settings-theme-option">
+      {options.map(option => <label key={option.value} htmlFor={`${formId}-${option.value}`} className="settings-theme-option">
         <span className={`settings-theme-preview settings-theme-preview-${option.value}`} aria-hidden="true"><span className="settings-preview-sidebar"><i /><i /><i /></span><span className="settings-preview-content"><i /><span><i /><i /></span><i /></span></span>
-        <span className="settings-theme-label"><Icon name={option.icon} size={17} /><span>{option.label}</span><input type="radio" name="theme" value={option.value} checked={preference === option.value} onChange={() => setPreference(option.value)} /></span>
+        <span className="settings-theme-label"><Icon name={option.icon} size={17} /><span>{option.label}</span><input id={`${formId}-${option.value}`} type="radio" name="theme" value={option.value} checked={preference === option.value} onChange={() => setPreference(option.value)} /></span>
       </label>)}
     </fieldset>
   </section>

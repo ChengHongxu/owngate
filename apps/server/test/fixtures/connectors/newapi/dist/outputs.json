@@ -1,0 +1,458 @@
+{
+  "account.balance": {
+    "output": {
+      "quota": {
+        "from": "$.data.quota",
+        "type": "number",
+        "transform": "quota_to_usd",
+        "unit": "USD",
+        "scope": "account",
+        "sensitivity": "financial"
+      },
+      "username": {
+        "from": "$.data.username",
+        "unit": "",
+        "scope": "account",
+        "sensitivity": "pii"
+      },
+      "email": {
+        "from": "$.data.email",
+        "unit": "",
+        "scope": "account",
+        "sensitivity": "pii"
+      }
+    },
+    "auth403": false
+  },
+  "account.usage": {
+    "output": {
+      "used_quota": {
+        "from": "$.data.used_quota",
+        "type": "number",
+        "transform": "quota_to_usd",
+        "unit": "USD",
+        "scope": "account",
+        "sensitivity": "financial"
+      },
+      "request_count": {
+        "from": "$.data.request_count",
+        "type": "integer",
+        "unit": "requests",
+        "scope": "account"
+      }
+    },
+    "auth403": true
+  },
+  "model.list": {
+    "output": {
+      "models": {
+        "from": "$.data",
+        "schema": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "auth403": true
+  },
+  "model.prices": {
+    "output": {
+      "models": {
+        "from": "$.data",
+        "sensitivity": "financial",
+        "schema": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "model_name"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "model_name": {
+                "type": "string"
+              },
+              "quota_type": {
+                "type": "integer"
+              },
+              "model_price": {
+                "type": "number",
+                "x-unit": "site_price",
+                "x-sensitivity": "financial"
+              },
+              "model_ratio": {
+                "type": "number",
+                "x-unit": "ratio",
+                "x-sensitivity": "financial"
+              },
+              "completion_ratio": {
+                "type": "number",
+                "x-unit": "ratio",
+                "x-sensitivity": "financial"
+              },
+              "cache_ratio": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "x-unit": "ratio"
+              },
+              "enable_groups": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "auth403": true
+  },
+  "usage.logs": {
+    "output": {
+      "total": {
+        "from": "$.data.total",
+        "type": "integer",
+        "unit": "records"
+      },
+      "records": {
+        "from": "$.data.items",
+        "sensitivity": "financial",
+        "schema": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "created_at": {
+                "type": "integer",
+                "x-unit": "unix_seconds"
+              },
+              "type": {
+                "type": "integer"
+              },
+              "model_name": {
+                "type": "string"
+              },
+              "quota": {
+                "type": "number",
+                "x-unit": "quota",
+                "x-sensitivity": "financial"
+              },
+              "prompt_tokens": {
+                "type": "integer",
+                "x-unit": "tokens"
+              },
+              "completion_tokens": {
+                "type": "integer",
+                "x-unit": "tokens"
+              },
+              "use_time": {
+                "type": "integer",
+                "x-unit": "seconds"
+              },
+              "channel": {
+                "type": "integer"
+              },
+              "user_id": {
+                "type": "integer",
+                "x-sensitivity": "pii"
+              },
+              "username": {
+                "type": "string",
+                "x-sensitivity": "pii"
+              }
+            }
+          }
+        }
+      }
+    },
+    "auth403": true
+  },
+  "usage.summary": {
+    "output": {
+      "quota": {
+        "from": "$.data.quota",
+        "type": "number",
+        "transform": "quota_to_usd",
+        "unit": "USD",
+        "scope": "period",
+        "sensitivity": "financial"
+      },
+      "rpm": {
+        "from": "$.data.rpm",
+        "type": "number",
+        "unit": "requests_per_minute"
+      },
+      "tpm": {
+        "from": "$.data.tpm",
+        "type": "number",
+        "unit": "tokens_per_minute"
+      }
+    },
+    "auth403": true
+  },
+  "system.status": {
+    "output": {
+      "available": {
+        "from": "$.success",
+        "type": "boolean"
+      }
+    },
+    "auth403": true
+  },
+  "channel.list": {
+    "output": {
+      "total": {
+        "from": "$.data.total",
+        "type": "integer",
+        "unit": "channels"
+      },
+      "channels": {
+        "from": "$.data.items",
+        "sensitivity": "financial",
+        "schema": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "type": {
+                "type": "integer"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "balance": {
+                "type": "number",
+                "x-unit": "site_balance",
+                "x-sensitivity": "financial"
+              },
+              "balance_updated_time": {
+                "type": "integer",
+                "x-unit": "unix_seconds"
+              },
+              "used_quota": {
+                "type": "number",
+                "x-unit": "quota",
+                "x-sensitivity": "financial"
+              },
+              "models": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "auth403": true
+  },
+  "channel.balance": {
+    "output": {
+      "id": {
+        "from": "$.data.id",
+        "type": "integer"
+      },
+      "name": {
+        "from": "$.data.name"
+      },
+      "balance": {
+        "from": "$.data.balance",
+        "type": "number",
+        "unit": "site_balance",
+        "sensitivity": "financial"
+      },
+      "balance_updated_time": {
+        "from": "$.data.balance_updated_time",
+        "type": "integer",
+        "unit": "unix_seconds"
+      }
+    },
+    "auth403": true
+  },
+  "admin.logs": {
+    "output": {
+      "total": {
+        "from": "$.data.total",
+        "type": "integer",
+        "unit": "records"
+      },
+      "records": {
+        "from": "$.data.items",
+        "sensitivity": "financial",
+        "schema": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "created_at": {
+                "type": "integer",
+                "x-unit": "unix_seconds"
+              },
+              "type": {
+                "type": "integer"
+              },
+              "model_name": {
+                "type": "string"
+              },
+              "quota": {
+                "type": "number",
+                "x-unit": "quota",
+                "x-sensitivity": "financial"
+              },
+              "prompt_tokens": {
+                "type": "integer",
+                "x-unit": "tokens"
+              },
+              "completion_tokens": {
+                "type": "integer",
+                "x-unit": "tokens"
+              },
+              "use_time": {
+                "type": "integer",
+                "x-unit": "seconds"
+              },
+              "channel": {
+                "type": "integer"
+              },
+              "user_id": {
+                "type": "integer",
+                "x-sensitivity": "pii"
+              },
+              "username": {
+                "type": "string",
+                "x-sensitivity": "pii"
+              }
+            }
+          }
+        }
+      }
+    },
+    "auth403": true
+  },
+  "admin.usage": {
+    "output": {
+      "quota": {
+        "from": "$.data.quota",
+        "type": "number",
+        "transform": "quota_to_usd",
+        "unit": "USD",
+        "scope": "period",
+        "sensitivity": "financial"
+      },
+      "rpm": {
+        "from": "$.data.rpm",
+        "type": "number",
+        "unit": "requests_per_minute"
+      },
+      "tpm": {
+        "from": "$.data.tpm",
+        "type": "number",
+        "unit": "tokens_per_minute"
+      }
+    },
+    "auth403": true
+  },
+  "admin.users": {
+    "output": {
+      "total": {
+        "from": "$.data.total",
+        "type": "integer",
+        "unit": "users"
+      },
+      "users": {
+        "from": "$.data.items",
+        "sensitivity": "financial",
+        "schema": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "integer",
+                "x-sensitivity": "pii"
+              },
+              "username": {
+                "type": "string",
+                "x-sensitivity": "pii"
+              },
+              "display_name": {
+                "type": "string",
+                "x-sensitivity": "pii"
+              },
+              "role": {
+                "type": "integer"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "quota": {
+                "type": "number",
+                "x-unit": "quota",
+                "x-sensitivity": "financial"
+              },
+              "used_quota": {
+                "type": "number",
+                "x-unit": "quota",
+                "x-sensitivity": "financial"
+              },
+              "request_count": {
+                "type": "integer",
+                "x-unit": "requests"
+              }
+            }
+          }
+        }
+      }
+    },
+    "auth403": true
+  }
+}

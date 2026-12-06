@@ -86,7 +86,7 @@ export function evalPath(root: unknown, segments: PathSegment[]): unknown[] {
     const next: unknown[] = [];
     for (const val of current) {
       if (seg.type === 'member') {
-        if (val !== null && typeof val === 'object' && seg.name in (val as object)) {
+        if (val !== null && typeof val === 'object' && Object.hasOwn(val, seg.name)) {
           next.push((val as Record<string, unknown>)[seg.name]);
         }
       } else if (seg.type === 'index') {

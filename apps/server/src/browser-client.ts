@@ -3,14 +3,13 @@
 // implementation backed by the real HMAC-signed HTTP client. Tests inject fake
 // implementations.
 
-import type { FieldMeta, ExecutionStep } from '@owngate/core';
+import type { BrowserPluginDescriptor } from '@owngate/connector-runtime';
+import type { FieldMeta, ExecutionStep, LoginCondition } from '@owngate/core';
 import { createHmac, randomBytes } from 'node:crypto';
-import type { LoginCondition as RuntimeLoginCondition } from '@owngate/connector-runtime';
 
-// Re-export for convenience
-export type LoginCondition = RuntimeLoginCondition;
+export type { LoginCondition } from '@owngate/core';
 
-const DEFAULT_DEADLINE_MS = 30_000;
+const DEFAULT_DEADLINE_MS = 45_000;
 
 export interface EgressPolicy { allowed_domains: string[]; strict: boolean }
 
@@ -46,6 +45,8 @@ export interface CookieImportResult {
 }
 
 export interface ProbeRequest {
+  trusted_binding?: string | undefined;
+  plugin_runtime?: BrowserPluginDescriptor | undefined;
   egress_policy?: EgressPolicy;
   connection_id: string;
   connector_id?: string;
@@ -56,6 +57,8 @@ export interface ProbeRequest {
 }
 
 export interface CheckRequest {
+  trusted_binding?: string | undefined;
+  plugin_runtime?: BrowserPluginDescriptor | undefined;
   egress_policy?: EgressPolicy;
   connection_id: string;
   connector_id?: string;
@@ -81,8 +84,10 @@ export interface CheckResult {
 
 /** The public interface for calling the browser worker. */
 export interface BrowserClient {
+  runtimeStatus?(): Promise<{ browser_plugins: boolean }>;
   openSession(connectionId: string, egressPolicy?: EgressPolicy): Promise<{ session_id: string }>;
   closeSession(connectionId: string): Promise<{ ok: boolean }>;
+  deleteProfile?(connectionId: string): Promise<{ ok: boolean; removed?: boolean }>;
   resumeSafety?(connectionId: string): Promise<{ ok: boolean }>;
   startLogin(req: LoginStartRequest): Promise<{ stream_token: string }>;
   stopLogin(connectionId: string): Promise<{ ok: boolean }>;
@@ -93,8 +98,8 @@ export interface BrowserClient {
     successWhen?: LoginCondition[],
     egressPolicy?: EgressPolicy,
   ): Promise<CookieImportResult>;
-  check(req: CheckRequest): Promise<CheckResult>;
-  probe(req: ProbeRequest): Promise<{ status: string; reason?: string; account?: unknown; connection_status?: 'paused' | 'needs_auth'; error_code?: string }>;
+  check(req: CheckRequest, signal?: AbortSignal): Promise<CheckResult>;
+  probe(req: ProbeRequest, signal?: AbortSignal): Promise<{ status: string; reason?: string; account?: unknown; connection_status?: 'paused' | 'needs_auth'; error_code?: string }>;
   /** Opens the signed screencast WebSocket (GET /v1/screencast?token=...). */
   openScreencast(streamToken: string): WebSocket;
 }
@@ -117,7 +122,8 @@ export function createBrowserClient(config: BrowserClientConfig): BrowserClient 
     return { 'X-Og-Sig': sig, 'X-Og-Ts': ts, 'X-Og-Nonce': nonce };
   }
 
-  async function rpcPost<T>(path: string, payload: unknown, deadlineMs = DEFAULT_DEADLINE_MS): Promise<T> {
+  async function rpcPost<T>(path: string, payload: unknown, deadlineMs = DEFAULT_DEADLINE_MS, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     const body = JSON.stringify(payload);
     const headers = sign('POST', path, body);
     const resp = await fetch(`${baseUrl}${path}`, {
@@ -127,10 +133,11 @@ export function createBrowserClient(config: BrowserClientConfig): BrowserClient 
         ...headers,
       },
       body,
-      signal: AbortSignal.timeout(deadlineMs),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(deadlineMs)]) : AbortSignal.timeout(deadlineMs),
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
+      signal?.throwIfAborted();
       throw new Error(`browser RPC ${path} → ${resp.status}: ${text}`);
     }
     return resp.json() as Promise<T>;
@@ -150,15 +157,17 @@ export function createBrowserClient(config: BrowserClientConfig): BrowserClient 
     return resp.json() as Promise<T>;
   }
 
-  function rpcWithDeadline<T>(path: string, req: CheckRequest | ProbeRequest): Promise<T> {
+  function rpcWithDeadline<T>(path: string, req: CheckRequest | ProbeRequest, signal?: AbortSignal): Promise<T> {
     const deadlineMs = req.deadline_ms ?? DEFAULT_DEADLINE_MS;
-    return rpcPost(path, { ...req, deadline_ms: deadlineMs }, deadlineMs);
+    return rpcPost(path, { ...req, deadline_ms: deadlineMs }, deadlineMs, signal);
   }
 
   return {
+    runtimeStatus: () => rpcGet('/v1/runtime', 5000),
     openSession: (connectionId, egressPolicy) => rpcPost('/v1/session/open', { connection_id: connectionId, ...(egressPolicy ? { egress_policy: egressPolicy } : {}) }),
     resumeSafety: (connectionId) => rpcPost('/v1/safety/resume', { connection_id: connectionId }),
     closeSession: (connectionId) => rpcPost('/v1/session/close', { connection_id: connectionId }),
+    deleteProfile: (connectionId) => rpcPost('/v1/profile/delete', { connection_id: connectionId }),
     startLogin: (req) => rpcPost('/v1/login/start', req, req.deadline_ms),
     stopLogin: (connectionId) => rpcPost('/v1/login/stop', { connection_id: connectionId }),
     loginStatus: (connectionId) => rpcGet(`/v1/login/status?connection_id=${encodeURIComponent(connectionId)}`),
@@ -169,8 +178,8 @@ export function createBrowserClient(config: BrowserClientConfig): BrowserClient 
         ...(successWhen !== undefined ? { success_when: successWhen } : {}),
         ...(egressPolicy ? { egress_policy: egressPolicy } : {}),
       }),
-    check: (req) => rpcWithDeadline('/v1/check', req),
-    probe: (req) => rpcWithDeadline('/v1/probe', req),
+    check: (req, signal) => rpcWithDeadline('/v1/check', req, signal),
+    probe: (req, signal) => rpcWithDeadline('/v1/probe', req, signal),
     openScreencast: (streamToken) => {
       const path = '/v1/screencast?token=' + encodeURIComponent(streamToken);
       const headers = sign('GET', path);

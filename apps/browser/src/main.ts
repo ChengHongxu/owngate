@@ -1,3 +1,5 @@
+import { validateBrowserPluginDescriptor, type BrowserPluginDescriptor } from '@owngate/connector-runtime'
+import { executeBrowserPlugin, browserPluginRuntimeAvailable } from './plugin-runtime.js'
 import { pageHealth } from './page-health.js'
 import { screenInputFailure, screenOrigin } from './screen-diagnostics.js'
 // Browser worker RPC server entry point (design doc §13.1)
@@ -144,17 +146,22 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     ...(egressProxy && egressSecret ? { egressControl: { baseUrl: process.env['BROWSER_EGRESS_CONTROL_URL'] ?? egressProxy, secret: egressSecret } } : {}),
   })
   const socialGuard = deps.socialGuard ?? (!deps.exec ? new SocialGuard(deps.sessionManager ? {} : { directory: PROFILES_DIR }) : undefined)
+  const shutdown = new AbortController()
+  const cancellations = new Map<string, AbortController>()
   const checkCache = new Map<string, CheckCacheEntry>()
   const inFlight = new Map<string, { fingerprint: string; result: Promise<ExecResult> }>()
 
   const app = Fastify({
-    ...(process.env['VITEST'] ? { logger: { level: 'error' } } : {}),
+    logger: { level: process.env['VITEST'] ? 'error' : 'warn' },
   })
   // Close login waits and screencasts before Fastify waits for upgraded
   // sockets. Context.close flushes persistent profiles before egress revocation.
   const screencastStops = new Set<Promise<void>>()
   app.addHook('preClose', async () => {
+    shutdown.abort(new Error('Browser worker is shutting down'))
+    for (const cancellation of cancellations.values()) cancellation.abort()
     await sessionManager.closeAll()
+    await Promise.allSettled([...inFlight.values()].map(execution => execution.result))
     await Promise.allSettled([...screencastStops])
   })
 
@@ -181,6 +188,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
 
   // HMAC auth on everything except GET /v1/health. Other GETs sign path + query.
   await app.register(makeHmacPlugin(rpcSecret))
+  app.get('/v1/runtime', async () => ({ browser_plugins: await browserPluginRuntimeAvailable() }))
 
   app.addHook('preHandler', async (request, reply) => {
     const body = bodyOf(request.body)
@@ -224,6 +232,19 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     if (!body || bad) return sendError(reply, invalidParams(bad ?? 'body must be a JSON object'))
     await sessionManager.closeSession(body['connection_id'] as string)
     return reply.send({ ok: true })
+  })
+
+  // ── POST /v1/profile/delete ───────────────────────────────────────────────
+  app.post('/v1/profile/delete', async (request, reply) => {
+    const body = bodyOf(request.body)
+    const bad = connectionIdError(body?.['connection_id'])
+    if (!body || bad) return sendError(reply, invalidParams(bad ?? 'body must be a JSON object'))
+    try {
+      const result = await sessionManager.deleteProfile(body['connection_id'] as string)
+      return reply.send({ ok: true, removed: result.removed })
+    } catch (e) {
+      return sendError(reply, errorFrom(e, 'INTERNAL_ERROR'))
+    }
   })
 
   // ── POST /v1/login/start ──────────────────────────────────────────────────
@@ -326,7 +347,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
   // Execution failures (deadline, browser down, a throwing handler) come back
   // as 200 {status: 'error', error} like any other execution result; only
   // results the executor produced are cached for exec_id replay.
-  app.post('/v1/check', async (request, reply) => {
+  app.post('/v1/check', { bodyLimit: 12 * 1024 * 1024 }, async (request, reply) => {
     const body = bodyOf(request.body)
     if (!body) return sendError(reply, invalidParams('body must be a JSON object'))
     const bad = connectionIdError(body['connection_id'])
@@ -339,6 +360,12 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     if (connectorId !== undefined && !isNonEmptyString(connectorId)) {
       return sendError(reply, invalidParams('connector_id must be a non-empty string'))
     }
+    const trustedBinding = body['trusted_binding']
+    if (trustedBinding !== undefined && (typeof trustedBinding !== 'string' || !/^[a-z][a-z0-9.-]{0,127}$/.test(trustedBinding))) return sendError(reply, invalidParams('invalid trusted browser binding'))
+    if (trustedBinding !== undefined && body['plugin_runtime'] !== undefined) return sendError(reply, invalidParams('browser runtime authorities are mutually exclusive'))
+    let pluginRuntime: BrowserPluginDescriptor | undefined
+    try { if (body['plugin_runtime'] !== undefined) pluginRuntime = validateBrowserPluginDescriptor(body['plugin_runtime'], connectorId, capability) }
+    catch { return sendError(reply, invalidParams('invalid browser runtime descriptor')) }
     const params = body['params'] ?? {}
     if (bodyOf(params) === undefined) return sendError(reply, invalidParams('params must be an object'))
     if (body['diagnostics'] !== undefined && typeof body['diagnostics'] !== 'boolean') return sendError(reply, invalidParams('diagnostics must be a boolean'))
@@ -356,7 +383,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
         ...(diagnostics ? { diagnostics: diagnostics.finish() } : {}) })
     }
 
-    const fingerprint = canonical({ connectionId, connectorId: connectorId ?? '', capability, params, diagnostics: Boolean(diagnostics) })
+    const fingerprint = canonical({ connectionId, connectorId: connectorId ?? '', capability, params, pluginRuntime: pluginRuntime?.digest ?? '', trustedBinding: trustedBinding ?? '', diagnostics: Boolean(diagnostics) })
     const now = Date.now()
     for (const [id, entry] of checkCache) if (entry.expiresAt <= now) checkCache.delete(id)
     // Bind execution ids to their original inputs, including the connection.
@@ -371,13 +398,16 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     }
     if (running) return reply.send(await running.result)
 
+    const cancellation = new AbortController()
+    cancellations.set(execId, cancellation)
     const result = (async (): Promise<ExecResult> => {
       const sessionReady = diagnostics?.start('browser.session', '准备浏览器会话')
       try {
         // The in-flight promise is shared before waiting on the connection
         // lock, so simultaneous retries cannot execute the operation twice.
-        const output = await withDeadline(deadlineMs, (signal) =>
-          sessionManager.withLockedEntry(
+        const output = await withDeadline(deadlineMs, (deadlineSignal) => {
+          const signal = AbortSignal.any([deadlineSignal, cancellation.signal])
+          return sessionManager.withLockedEntry(
             connectionId,
             async (entry) => {
               sessionReady?.('success', '已取得此连接的独立会话和执行锁')
@@ -389,13 +419,26 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
               }
               guardReady?.('success', '本次查询符合冷却期和每日预算')
               const args = [entry.context, capability, params as Record<string, unknown>, deadlineMs, signal, connectorId] as const
-              const result = diagnostics ? await exec(...args, diagnostics) : await exec(...args)
+              const result = pluginRuntime
+                ? await executeBrowserPlugin(
+                    entry.context,
+                    pluginRuntime,
+                    connectorId,
+                    capability,
+                    params,
+                    deadlineMs,
+                    signal,
+                    (info) => app.log.warn({ connectionId, ...info }, 'browser plugin execution failed'),
+                  )
+                : await exec(...args, diagnostics, trustedBinding)
+              signal.throwIfAborted()
               await socialGuard?.after(connectionId, result)
+              signal.throwIfAborted()
               return result
             },
             signal,
-          ),
-        )
+          )
+        })
         const recorded = diagnostics ? { ...output, diagnostics: diagnostics.finish() } : output
         checkCache.set(execId, { fingerprint, result: recorded, expiresAt: Date.now() + CHECK_CACHE_TTL_MS })
         return recorded
@@ -404,6 +447,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
         diagnostics?.interrupt(error.code)
         return { status: 'error', error, ...(diagnostics ? { diagnostics: diagnostics.finish() } : {}) }
       } finally {
+        cancellations.delete(execId)
         inFlight.delete(execId)
       }
     })()
@@ -426,14 +470,14 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     if (!body || !isNonEmptyString(body['exec_id'])) {
       return sendError(reply, invalidParams('exec_id is required'))
     }
-    // M1: no in-flight exec registry yet — report best-effort state.
+    cancellations.get(body['exec_id'])?.abort(new Error('Execution cancelled'))
     return reply.send({ cancel_state: 'requested' })
   })
 
   // ── POST /v1/probe ───────────────────────────────────────────────────────
   // Login state, not "is a browser running" (§13.1). Outcomes, including a
   // missed deadline, are 200 {status, reason?, account?}.
-  app.post('/v1/probe', async (request, reply) => {
+  app.post('/v1/probe', { bodyLimit: 12 * 1024 * 1024 }, async (request, reply) => {
     const body = bodyOf(request.body)
     if (!body) return sendError(reply, invalidParams('body must be a JSON object'))
     const bad = connectionIdError(body['connection_id'])
@@ -454,13 +498,23 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
     if (!deadline.ok || deadline.value === undefined) {
       return sendError(reply, invalidParams(deadline.ok ? 'deadline_ms is required' : deadline.error))
     }
+    const trustedBinding = body['trusted_binding']
+    if (trustedBinding !== undefined && (typeof trustedBinding !== 'string' || !/^[a-z][a-z0-9.-]{0,127}$/.test(trustedBinding))) return sendError(reply, invalidParams('invalid trusted browser binding'))
+    if (trustedBinding !== undefined && body['plugin_runtime'] !== undefined) return sendError(reply, invalidParams('browser runtime authorities are mutually exclusive'))
+    let pluginRuntime: BrowserPluginDescriptor | undefined
+    try { if (body['plugin_runtime'] !== undefined) {
+      if (!whoami) throw new Error('whoami required')
+      pluginRuntime = validateBrowserPluginDescriptor(body['plugin_runtime'], connectorId, whoami)
+    } } catch { return sendError(reply, invalidParams('invalid browser runtime descriptor')) }
     return reply.send(
       await probeLoginState(
         sessionManager,
         async (...args) => {
           const stopped = await socialGuard?.before(body['connection_id'] as string)
           if (stopped) return stopped
-          const result = await exec(...args)
+          const result = pluginRuntime
+            ? await executeBrowserPlugin(args[0], pluginRuntime, connectorId, args[1], args[2], args[3], args[4]!)
+            : await exec(args[0], args[1], args[2], args[3], args[4], args[5], args[6], trustedBinding)
           await socialGuard?.after(body['connection_id'] as string, result)
           return result
         },
@@ -473,6 +527,7 @@ export async function buildBrowserServer(deps: BrowserServerDeps = {}) {
           deadlineMs: deadline.value,
         },
         deps.probeTiming ?? {},
+        shutdown.signal,
       ),
     )
   })
@@ -639,8 +694,8 @@ if (isMain) {
     stopping = true
     void app.close().then(() => process.exit(0), () => process.exit(1))
   }
-  process.once('SIGTERM', stop)
-  process.once('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  process.on('SIGINT', stop)
   try { await app.listen({ port: PORT, host: '0.0.0.0' }) }
   catch (error) { await app.close(); throw error }
   app.log.info(`owngate-browser listening on port ${PORT}`)

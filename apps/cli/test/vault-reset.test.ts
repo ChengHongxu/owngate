@@ -19,8 +19,7 @@ const oldKey = '71'.repeat(32), newKey = '82'.repeat(32), privateValue = 'vault-
 const cleanup: Array<() => Promise<void>> = []
 const taskStatuses = ['pending', 'running', 'success', 'failed', 'cancelled', 'unknown_outcome']
 const proposalStatuses = ['pending', 'approved', 'stale', 'running', 'executed', 'rejected', 'expired', 'unknown_outcome']
-const removedTables = ['credentials', 'results_cache', 'totp_secrets', 'login_sessions', 'monitors', 'notification_channels',
-  'monitor_runtime', 'approvals', 'og_action_approvals']
+const removedTables = ['credentials', 'results_cache', 'totp_secrets', 'login_sessions', 'approvals', 'og_action_approvals']
 beforeAll(async () => {
   await execute(resolve(root, 'apps/cli/node_modules/.bin/tsc'), ['-p', 'tsconfig.json'], { cwd: resolve(root, 'apps/cli') })
 }, 30_000)
@@ -66,11 +65,6 @@ async function fixture() {
     { sql: 'CREATE TABLE og_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)' },
     { sql: "INSERT INTO og_settings VALUES('actions_paused','false')" },
     { sql: "INSERT INTO og_vault_meta VALUES('key_check',?)", params: [JSON.stringify(vault.encryptJSON('owngate.vault.v2', vaultContext.keyCheck()))] },
-    { sql: 'CREATE TABLE monitor_runtime(monitor_id TEXT PRIMARY KEY REFERENCES monitors(id),config TEXT NOT NULL,state TEXT NOT NULL,next_run_at TEXT)' },
-    { sql: "INSERT INTO notification_channels(id,type,config) VALUES('smtp','smtp',?)", params: [JSON.stringify(vault.encryptJSON({ pass: privateValue }, vaultContext.notification('smtp')))] },
-    { sql: "INSERT INTO monitors(id,connection_id,capability_id,cron,condition,channel_id) VALUES('monitor','connection','test.read','* * * * *','{}','smtp')" },
-    { sql: "INSERT INTO monitor_runtime VALUES('monitor',?,?,NULL)", params: [JSON.stringify(vault.encryptJSON({ input: privateValue }, vaultContext.monitor('monitor', 'config'))), JSON.stringify(vault.encryptJSON({ last: privateValue }, vaultContext.monitor('monitor', 'state')))] },
-    { sql: "INSERT INTO channel_upstream_links(connection_id,channel_id,upstream_connection_id) VALUES('connection','17','connection')" },
   ])
   for (const status of taskStatuses) {
     const id = `task-${status}`
@@ -129,7 +123,7 @@ describe('spawned offline vault reset', () => {
 
   it('discards all encrypted payloads, pauses connections and preserves safe configuration and audit history', async () => {
     const f = await fixture()
-    const preserved = await Promise.all(['connectors', 'clients', 'grants', 'channel_upstream_links', 'webauthn_credentials'].map((table) => f.db.rawQuery(`SELECT * FROM ${table}`)))
+    const preserved = await Promise.all(['connectors', 'clients', 'grants', 'webauthn_credentials'].map((table) => f.db.rawQuery(`SELECT * FROM ${table}`)))
     const { stdout, stderr } = await f.run(['--confirm'])
     expect(JSON.parse(stdout)).toMatchObject({ status: 'vault_reset', browser_profiles_cleared: true, browser_profiles_discarded: 2,
       connections_paused: 1, task_payloads_discarded: taskStatuses.length, proposal_payloads_discarded: proposalStatuses.length })
@@ -140,7 +134,7 @@ describe('spawned offline vault reset', () => {
     expect(await f.db.rawQuery('SELECT token FROM og_action_claims WHERE token IS NOT NULL')).toEqual([])
     expect(await f.db.rawQuery("SELECT value FROM og_settings WHERE key='actions_paused'")).toEqual([{ value: 'true' }])
     expect(await f.db.rawQuery('SELECT username,password_hash,totp_enabled FROM admin_users')).toEqual([{ username: 'administrator', password_hash: 'retained-password-hash', totp_enabled: 0 }])
-    expect(await Promise.all(['connectors', 'clients', 'grants', 'channel_upstream_links', 'webauthn_credentials'].map((table) => f.db.rawQuery(`SELECT * FROM ${table}`)))).toEqual(preserved)
+    expect(await Promise.all(['connectors', 'clients', 'grants', 'webauthn_credentials'].map((table) => f.db.rawQuery(`SELECT * FROM ${table}`)))).toEqual(preserved)
     const connection = await f.db.getConnection('connection')
     expect(connection).toMatchObject({ paused: true, label: 'Original label', scope: 'organization', tags: ['fixture'], config: { base_url: 'https://example.com', role: 'user' },
       capability_states: { 'test.read': { status: 'needs_auth' }, 'test.partial': { status: 'needs_auth' }, 'post.create': { status: 'disabled', reason: 'writes disabled' } } })
@@ -307,7 +301,7 @@ describe('spawned offline vault reset', () => {
 
   it('handles older databases without optional runtime tables and recreates the paused action setting', async () => {
     const f = await fixture()
-    await f.db.rawTransaction(['og_action_meta', 'og_action_approvals', 'og_action_claims', 'og_vault_meta', 'monitor_runtime', 'og_settings']
+    await f.db.rawTransaction(['og_action_meta', 'og_action_approvals', 'og_action_claims', 'og_vault_meta', 'og_settings']
       .map((table) => ({ sql: `DROP TABLE ${table}` })))
     expect(JSON.parse((await f.run(['--confirm'])).stdout)).toMatchObject({ status: 'vault_reset', actions_paused: true })
     expect(await f.db.rawQuery("SELECT value FROM og_settings WHERE key='actions_paused'")).toEqual([{ value: 'true' }])

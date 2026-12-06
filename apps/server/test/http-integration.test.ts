@@ -1,5 +1,5 @@
 // Exercise the production manifests through real HTTP, MCP and a CLI process.
-import { beforeAll, afterAll, describe, it, expect } from 'vitest';
+import { beforeAll, afterAll, describe, it, expect, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -9,8 +9,10 @@ import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import type { Grant, ResultEnvelope } from '@owngate/core';
 import { buildServer } from '../src/main.js';
+import { installationGrant } from '../src/plugins/grant.js';
 import { adminWithStepUp, tempDbPath } from './helpers/admin.js';
 import type { AdminSession } from './helpers/admin.js';
+import { FIXTURE_CONNECTORS_DIR } from './helpers/reference-connectors.js';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const TOKEN = 'fixture-upstream-access-token';
@@ -23,6 +25,8 @@ let connectionId: string;
 let client: { id: string; token: string };
 let ratio: number | undefined = 250000;
 let requests = 0;
+let rejectUpstream = false;
+let upstreamFailure = false;
 let configDir: string;
 const fixtureDb = tempDbPath('owngate-http-integration-');
 
@@ -44,7 +48,7 @@ async function query(token: string, noCache = false) {
 async function mcpQuery(token: string) {
   const response = await app.inject({ method: 'POST', url: '/mcp', headers: {
     authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
-  }, payload: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'query', arguments: {
+  }, payload: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'invoke_capability', arguments: {
     connection_id: connectionId, capability_id: 'account.balance', no_cache: true,
   } } } });
   const data = response.body.split('\n').find((line) => line.startsWith('data:'));
@@ -72,7 +76,8 @@ beforeAll(async () => {
     response.setHeader('content-type', 'application/json');
     if (request.url === '/api/status') return response.end(JSON.stringify({ success: true, data: ratio === undefined ? {} : { quota_per_unit: ratio } }));
     requests++;
-    if (request.headers.authorization !== `Bearer ${TOKEN}` || request.headers['new-api-user'] !== '42') {
+    if (upstreamFailure) { response.statusCode = 503; return response.end('{}'); }
+    if (rejectUpstream || request.headers.authorization !== `Bearer ${TOKEN}` || request.headers['new-api-user'] !== '42') {
       response.statusCode = 401;
       return response.end(JSON.stringify({ success: false }));
     }
@@ -80,7 +85,9 @@ beforeAll(async () => {
   });
   await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', done));
   baseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
-  server = await buildServer({ dbPath: fixtureDb.path }); app = server.app;
+  // Allow only this controlled upstream; production HTTP egress stays fail-closed.
+  vi.stubEnv('HTTP_PRIVATE_ORIGINS', baseUrl);
+  server = await buildServer({ dbPath: fixtureDb.path, connectorsDir: FIXTURE_CONNECTORS_DIR }); app = server.app;
   admin = await adminWithStepUp(app);
   const created = await app.inject({ method: 'POST', url: '/admin/connections', headers: admin.headers,
     payload: { connector_id: 'newapi', label: 'Fixture API', config: { base_url: baseUrl, user_id: '42' } } });
@@ -96,10 +103,12 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await app?.close();
-  if (upstream) await new Promise<void>((done) => upstream.close(() => done()));
-  fixtureDb.cleanup();
-  if (configDir) rmSync(configDir, { recursive: true, force: true });
+  try {
+    await app?.close();
+    if (upstream) await new Promise<void>((done) => upstream.close(() => done()));
+    fixtureDb.cleanup();
+    if (configDir) rmSync(configDir, { recursive: true, force: true });
+  } finally { vi.unstubAllEnvs(); }
 });
 
 describe('production HTTP manifest integration', () => {
@@ -224,11 +233,36 @@ describe('production HTTP manifest integration', () => {
     } finally { ratio = 250000; }
   });
 
+  it('preserves explicit null input through the admin invocation entry point', async () => {
+    const existing = server.connectorRegistry.getManifest('newapi')!.compiled;
+    const runtime = server.connectorRegistry.getPluginRuntime('newapi');
+    const cap = existing.capabilities['account.balance']!;
+    server.connectorRegistry.register('newapi', { ...existing, capabilities: { ...existing.capabilities,
+      'account.balance': { ...cap, input: { type: 'null' } } } });
+    if (runtime) server.connectorRegistry.registerPluginRuntime('newapi', runtime);
+    const dispatch = vi.spyOn(server.services.dispatch, 'dispatch');
+    try {
+      const response = await app.inject({ method: 'POST', url: '/admin/invoke', headers: admin.headers,
+        payload: { connection_id: connectionId, capability_id: cap.id, input: null, no_cache: true } });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().outcome).toBe('success');
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ id: connectionId }),
+        expect.objectContaining({ id: cap.id }), null, expect.any(AbortSignal));
+    } finally {
+      dispatch.mockRestore();
+      server.connectorRegistry.register('newapi', existing);
+      if (runtime) server.connectorRegistry.registerPluginRuntime('newapi', runtime);
+    }
+  });
+
   it('rejects every action through the admin entry point before making an upstream request', async () => {
     const cap = server.connectorRegistry.getCapability('newapi', 'account.balance')!;
     const existing = server.connectorRegistry.getManifest('newapi')!.compiled;
-    server.connectorRegistry.register('newapi', { ...existing, capabilities: { ...existing.capabilities,
-      'account.write': { ...cap, id: 'account.write', kind: 'action', effect: 'write', cache: null } } });
+    const runtime = server.connectorRegistry.getPluginRuntime('newapi');
+    server.connectorRegistry.register('newapi', { ...existing,
+      executionBindings: { ...existing.executionBindings, 'account.write': { kind: 'unavailable', reason: 'missing-implementation' } },
+      capabilities: { ...existing.capabilities, 'account.write': { ...cap, id: 'account.write', kind: 'action', effect: 'write', cache: null } } });
+    if (runtime) server.connectorRegistry.registerPluginRuntime('newapi', runtime);
     const before = requests;
     const response = await app.inject({ method: 'POST', url: '/admin/invoke', headers: admin.headers,
       payload: { connection_id: connectionId, capability_id: 'account.write' } });
@@ -248,6 +282,114 @@ describe('production HTTP manifest integration', () => {
     expect(restored.json().verified).toBe(true);
   });
 
+  it('does not dispatch a durable query cancelled while waiting in the ordinary connection queue', async () => {
+    const c = await createClient();
+    const resource = await server.domainService.create(c.id, { connection_id: connectionId, connector_id: 'managed-query', kind: 'asset', config: { capability_id: 'account.balance' } });
+    const dispatch = server.services.dispatch.dispatch.bind(server.services.dispatch);
+    let release!: () => void;
+    let started!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const calls = vi.spyOn(server.services.dispatch, 'dispatch').mockImplementationOnce(async (...args) => {
+      started();
+      await blocked;
+      return dispatch(...args);
+    });
+    let queued!: () => void;
+    const waiting = new Promise<void>(resolve => { queued = resolve; });
+    const cache = vi.spyOn(server.services.cache, 'get').mockImplementation(async () => { queued(); return undefined; });
+    let first: ReturnType<typeof query> | undefined;
+    try {
+      first = app.inject({ method: 'POST', url: '/admin/invoke', headers: admin.headers,
+        payload: { connection_id: connectionId, capability_id: 'account.usage', no_cache: true } });
+      await entered;
+      const operation = await server.domainService.submit(c.id, resource.id, 'query', {});
+      await server.domainService.tick();
+      await expect.poll(async () => (await server.domainService.operation(c.id, operation.id)).state).toBe('running');
+      await waiting;
+      // The cache miss resumes into the connection queue before cancellation.
+      await server.domainService.cancel(c.id, operation.id);
+      release();
+      await first;
+      await server.domainService.stop();
+      expect((await server.domainService.operation(c.id, operation.id)).state).toBe('cancelled');
+      expect(calls).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await first;
+      cache.mockRestore();
+      calls.mockRestore();
+      server.domainService.start();
+    }
+  });
+
+  it('preserves terminal query failure attribution and current history authorization', async () => {
+    const c = await createClient();
+    const manifest = server.connectorRegistry.getManifest('newapi')!;
+    const runtime = server.connectorRegistry.getPluginRuntime('newapi');
+    const plugin = { plugin_id: 'example/query', release_digest: 'a'.repeat(64) };
+    const resource = await server.domainService.create(c.id, { connection_id: connectionId, connector_id: 'managed-query', kind: 'asset', config: { capability_id: 'account.balance' } });
+    const connection = server.services.connections.get(connectionId)!;
+    const states = connection.capability_states;
+    try {
+      connection.capability_states = { ...states, 'account.balance': { status: 'needs_auth', reason: 'AUTH_EXPIRED' } };
+      const blocked = await server.domainService.submit(c.id, resource.id, 'query', {});
+      await server.domainService.tick();
+      await expect.poll(async () => (await server.domainService.operation(c.id, blocked.id)).state).toBe('needs_auth');
+      expect((await server.domainService.operation(c.id, blocked.id)).result).toBeNull();
+      connection.capability_states = states;
+      upstreamFailure = true;
+      const compiled: import('@owngate/connector-runtime').CompiledConnector = { ...manifest.compiled,
+        capabilities: { 'account.balance': { ...manifest.compiled.capabilities['account.balance']!, cache: null } },
+        executionBindings: { 'account.balance': { kind: 'http', implementation: 'declarative' } },
+        capabilityDefs: { 'account.balance': { ...manifest.compiled.capabilityDefs!['account.balance']!,
+          request: { method: 'GET', path: '/api/user/self' } } } };
+      for (const identity of [plugin, undefined]) {
+        // Each fault scenario starts with an explicitly recovered connection;
+        // retries from the prior scenario may have opened its circuit.
+        const resumed = await app.inject({ method: 'PATCH', url: `/admin/connections/${connectionId}/state`, headers: admin.headers, payload: { paused: false } });
+        expect(resumed.statusCode, resumed.body).toBe(200);
+        const register = (identity?: typeof plugin) => server.connectorRegistry.register('newapi', compiled, identity,
+          identity ? installationGrant(identity.plugin_id, identity.release_digest, compiled, ['account.balance']) : undefined);
+        register(identity);
+        const operation = await server.domainService.submit(c.id, resource.id, 'query', {});
+        await server.domainService.tick();
+        await expect.poll(async () => (await server.domainService.operation(c.id, operation.id)).attempts.some(attempt => attempt.state === 'retry')).toBe(true);
+        await expect.poll(async () => {
+          await server.db.rawRun("UPDATE og_operations SET due=0 WHERE id=? AND state='pending'", [operation.id]);
+          await server.domainService.tick();
+          return (await server.domainService.operation(c.id, operation.id)).state;
+        }, { timeout: 5000 }).toBe('failed');
+        const history = await server.domainService.operation(c.id, operation.id);
+        expect(history.result).toEqual(identity ? { source: { plugin: identity } } : null);
+        expect(history.attempts.length).toBeGreaterThan(1);
+        for (const attempt of history.attempts)
+          expect('source' in attempt ? attempt.source : undefined).toEqual(identity ? { plugin: identity } : undefined);
+        if (identity) {
+          register({ ...plugin, release_digest: 'c'.repeat(64) });
+          const reread = await server.domainService.operation(c.id, operation.id);
+          expect(reread.result).toBeNull();
+          expect(reread.attempts).toEqual(history.attempts);
+          register(identity);
+          expect((await server.domainService.operation(c.id, operation.id)).result).toEqual(history.result);
+          await app.inject({ method: 'POST', url: '/admin/grants', headers: admin.headers, payload: { client_id: c.id, connection_id: connectionId, capabilities: [] } });
+          await expect(server.domainService.operation(c.id, operation.id)).rejects.toMatchObject({ code: 'CAPABILITY_FORBIDDEN' });
+          await app.inject({ method: 'POST', url: '/admin/grants', headers: admin.headers, payload: { client_id: c.id, connection_id: connectionId, capabilities: ['account.balance'] } });
+        }
+      }
+    } finally {
+      rejectUpstream = false;
+      upstreamFailure = false;
+      connection.capability_states = states;
+      server.connectorRegistry.register('newapi', manifest.compiled);
+      if (runtime) server.connectorRegistry.registerPluginRuntime('newapi', runtime);
+      const resumed = await app.inject({ method: 'PATCH', url: `/admin/connections/${connectionId}/state`, headers: admin.headers, payload: { paused: false } });
+      expect(resumed.statusCode, resumed.body).toBe(200);
+      const restored = await app.inject({ method: 'PUT', url: `/admin/connections/${connectionId}/credentials`, headers: admin.headers, payload: { credentials: { access_token: TOKEN } } });
+      expect(restored.json().verified, restored.body).toBe(true);
+    }
+  });
+
   it('preserves existing capability grants and field visibility when accessed as a durable asset', async () => {
     const c=await createClient({pii:true,financial:true,content:true});
     const resource=await server.domainService.create(c.id,{connection_id:connectionId,connector_id:'managed-query',kind:'asset',config:{capability_id:'account.balance'}});
@@ -263,7 +405,7 @@ describe('production HTTP manifest integration', () => {
 
   it('preserves credentials and verified states across restart, then enforces grant revocation', async () => {
     await app.close();
-    server = await buildServer({ dbPath: fixtureDb.path }); app = server.app;
+    server = await buildServer({ dbPath: fixtureDb.path, connectorsDir: FIXTURE_CONNECTORS_DIR }); app = server.app;
     admin = await adminWithStepUp(app, admin.totpSecret);
     expect(server.services.connections.get(connectionId)?.capability_states['account.balance']?.status).toBe('supported');
     const restored = (await query(client.token, true)).json();

@@ -1,7 +1,6 @@
 import type { FieldMeta } from '@owngate/core'
-export type Platform = 'bilibili' | 'xiaohongshu' | 'zhihu' | 'x'
 export interface SocialFeedItem {
-  platform: Platform
+  platform: string
   id: string
   url: string
   kind: 'video' | 'note' | 'answer' | 'article' | 'post'

@@ -48,7 +48,7 @@ docker compose -f deploy/docker-compose.yml run --rm --no-deps \
   --db /data/owngate.db --profiles-dir /profiles --confirm
 ```
 
-成功输出 `status: vault_reset` 后，将新的主密钥以 0600 / UID 1000 安装到 `deploy/secrets/master_key`（已准备新文件时沿用），确认环境变量没有覆盖它，再启动 server/browser。管理员密码、Passkey、客户端令牌与授权、连接配置、扩展及审计保留；TOTP、凭据、缓存、SMTP/监控配置和浏览器登录态清除。任务和提案保留元数据，原输入与结果丢弃；所有连接暂停，写操作继续关闭。重新登录，配置 MFA、凭据和通知，逐项验证后再恢复连接。
+成功输出 `status: vault_reset` 后，将新的主密钥以 0600 / UID 1000 安装到 `deploy/secrets/master_key`（已准备新文件时沿用），确认环境变量没有覆盖它，再启动 server/browser。管理员密码、Passkey、客户端令牌与授权、连接配置、已安装插件及审计保留；TOTP、凭据、缓存和浏览器登录态清除。任务和提案保留元数据，原输入与结果丢弃；所有连接暂停，写操作继续关闭。重新登录，配置 MFA、凭据和通知，逐项验证后再恢复连接。
 
 命令先隔离 profile，再原子提交数据库重置，提交后删除隔离内容。非零退出时按错误提示处理：数据库回滚会尝试恢复 profile；`COMMITTED` 表示已提交，需保持两服务停机并清理报告的隔离目录；`UNKNOWN` 表示提交结果尚未确认，需核查 `vault.reset` 审计，确认结果前不能恢复旧 profile。中断遗留的隔离目录会阻止直接重跑。重置属于逻辑删除，旧备份、SQLite/WAL 和磁盘残留仍须按原敏感数据管理。
 

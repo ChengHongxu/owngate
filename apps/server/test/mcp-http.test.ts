@@ -6,8 +6,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { LATEST_PROTOCOL_VERSION, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { DbClient } from '@owngate/db';
-import { ok } from '@owngate/core';
-import type { Capability, Client, Connection, Grant, InvokeServices } from '@owngate/core';
+import { ok, partial, fail, err, isResultEnvelope } from '@owngate/core';
+import type { Capability, Client, Connection, Grant, InvokeOptions, InvokeServices, ResultEnvelope } from '@owngate/core';
+import { SecretRedactor } from '@owngate/vault';
+import { registerRestRoutes } from '../src/routes/rest.js';
 import { registerMcpRoutes } from '../src/routes/mcp.js';
 import { McpPinStore } from '../src/mcp/pins.js';
 import type { McpPin } from '../src/mcp/pins.js';
@@ -19,7 +21,7 @@ const capability: Capability = { id: 'feed.list', title: 'Feed', description: 'C
   input: { type: 'object', additionalProperties: false, required: ['limit'], properties: { limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, source: { type: 'string', enum: ['following', 'recommended'], default: 'following' }, filter: { oneOf: [{ type: 'string', pattern: '^topic:' }, { type: 'object', additionalProperties: false, required: ['tags'], properties: { tags: { type: 'array', minItems: 1, items: { type: 'string' } } } }] } } },
   output: { type: 'object', properties: { text: { type: 'string', 'x-untrusted': true, 'x-sensitivity': 'content' } } }, cache: null, long_running: false, cancel: 'none', idempotency: 'native', verify: null, transport: 'browser', support: { status: 'supported' } };
 
-async function fixture() {
+async function fixture(options: Partial<InvokeOptions> = {}) {
   const db = new DbClient(':memory:');
   cleanup.push(() => db.close());
   await db.upsertConnector({ id: 'fixture', version: '1.0.0', title: 'Fixture', transport: 'browser', manifest: {} });
@@ -47,7 +49,10 @@ async function fixture() {
     if (!request.headers['x-fixture-admin']) return reply.code(401).send({ error: 'admin required' });
     if (request.routeOptions.config.stepUp && request.headers['x-fixture-step-up'] !== 'yes') return reply.code(403).send({ code: 'STEP_UP_REQUIRED', error: 'Step-up required' });
   });
-  const controller = await registerMcpRoutes(app, { db, services, invokeOpts: { hashToken, redactOutput: value => value }, now: () => time });
+  const deps = { registry: { getExecutionBinding: () => undefined }, db, services,
+    invokeOpts: { hashToken, redactOutput: (value: unknown) => value, ...options }, now: () => time };
+  const controller = await registerMcpRoutes(app, deps);
+  await registerRestRoutes(app, deps);
   await app.listen({ host: '127.0.0.1', port: 0 });
   cleanup.push(() => app.close());
   const address = app.server.address();
@@ -71,6 +76,65 @@ async function fixture() {
 }
 
 describe('MCP Streamable HTTP with real TCP and official client SDK', () => {
+  it.each(['rest', 'invoke_capability', 'pinned', 'query_many'] as const)(
+    'preserves host envelope metadata through %s while scrubbing business values', async entry => {
+      const secret = 'public-query-fixture-secret';
+      const redactor = new SecretRedactor();
+      redactor.register('fixture', [secret]);
+      const f = await fixture({ sanitize: value => redactor.redact(value) });
+      f.cap.output = { type: 'object' };
+      if (entry === 'pinned') expect((await f.createPin()).status).toBe(201);
+      const sdk = entry === 'rest' ? undefined : (await f.connect()).sdk;
+      const source = { connection_id: f.connection.id, connection_label: f.connection.label,
+        capability_id: f.cap.id, support: f.cap.support };
+      const business = ok({ token: 'nested-business-token' }, source, {
+        fields: { token: { status: 'unknown', reason: secret } },
+      });
+      const data = { text: secret, token: 'output-token', business };
+      const metadata = { fields: { token: { status: 'redacted' as const, reason: secret },
+        api_key: { status: 'unavailable' as const, reason: secret } }, warnings: [secret] };
+      const error = err('PARSE_FAILED', secret, { details: { token: 'error-token', message: secret } });
+      const envelopes = [ok(data, source, metadata), partial(data, error, source, metadata), fail(error, source, metadata)];
+      for (const envelope of envelopes) {
+        f.dispatch.mockResolvedValueOnce(envelope);
+        let result: ResultEnvelope;
+        if (entry === 'rest') {
+          const response = await fetch(f.origin + '/api/invoke', { method: 'POST',
+            headers: { authorization: 'Bearer token-0', 'content-type': 'application/json' },
+            body: JSON.stringify({ connection_id: f.connection.id, capability_id: f.cap.id, input: { limit: 1 } }),
+          });
+          expect(response.status).toBe(envelope.outcome === 'error' ? 500 : 200);
+          result = await response.json() as ResultEnvelope;
+        } else {
+          const name = entry === 'pinned' ? 'my_feed' : entry;
+          const args = entry === 'pinned' ? { limit: 1 } : entry === 'query_many'
+            ? { connection_ids: [f.connection.id], capability_id: f.cap.id, input: { limit: 1 } }
+            : { connection_id: f.connection.id, capability_id: f.cap.id, input: { limit: 1 } };
+          const response = await sdk!.callTool({ name, arguments: args }) as CallToolResult;
+          expect(response.isError === true).toBe(entry !== 'query_many' && envelope.outcome === 'error');
+          const content = response.content[0];
+          if (content?.type !== 'text') throw new Error('Expected query text content');
+          expect(JSON.parse(content.text)).toEqual(response.structuredContent);
+          expect(response._meta).toMatchObject({ 'owngate/untrusted': true });
+          result = entry === 'query_many'
+            ? (response.structuredContent!['results'] as ResultEnvelope[])[0]!
+            : response.structuredContent as unknown as ResultEnvelope;
+        }
+        expect(isResultEnvelope(result), JSON.stringify(result)).toBe(true);
+        expect(result.outcome).toBe(envelope.outcome);
+        expect(result.fields).toEqual({ token: { status: 'redacted', reason: '[REDACTED]' },
+          api_key: { status: 'unavailable', reason: '[REDACTED]' } });
+        expect(result.warnings).toEqual(['[REDACTED]']);
+        if (result.outcome !== 'error') expect(result.data).toMatchObject({ text: '[REDACTED]', token: '[REDACTED]',
+          business: { data: { token: '[REDACTED]' }, fields: { token: '[REDACTED]' } } });
+        if (result.error) expect(result.error).toMatchObject({ message: '[REDACTED]',
+          details: { token: '[REDACTED]', message: '[REDACTED]' } });
+        for (const value of [secret, 'output-token', 'nested-business-token', 'error-token'])
+          expect(JSON.stringify(result)).not.toContain(value);
+      }
+      expect(f.dispatch).toHaveBeenCalledTimes(3);
+    });
+
   it('publishes exact pinned JSON Schema and annotations, validates it, and marks site content untrusted', async () => {
     const f = await fixture();
     const pinResponse = await f.createPin();
@@ -83,13 +147,14 @@ describe('MCP Streamable HTTP with real TCP and official client SDK', () => {
     expect(sdk.getInstructions()).toContain('no_cache');
     expect(sdk.getInstructions()).not.toMatch(/hosting|widget|runtime/i);
     const tools = (await sdk.listTools()).tools;
-    expect(tools.map(tool => tool.name)).toEqual(['query', 'query_many', 'list_connections', 'list_capabilities', 'describe_capability', 'my_feed']);
+    expect(tools.map(tool => tool.name)).toEqual(['list_connections', 'list_capabilities', 'describe_capability', 'invoke_capability', 'query_many', 'my_feed']);
     const pinned = tools.find(tool => tool.name === 'my_feed');
     expect(pinned?.inputSchema).toEqual(f.cap.input);
     expect(pinned?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
     expect(pinned?._meta?.['owngate/outputSchema']).toEqual(f.cap.output);
     expect(pinned?._meta).toMatchObject({ 'owngate/connectionId': f.connection.id, 'owngate/capabilityId': f.cap.id });
-    expect(tools.find(tool => tool.name === 'query')?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: true });
+    expect(tools.find(tool => tool.name === 'invoke_capability')?.annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
+    expect(tools.find(tool => tool.name === 'query_many')?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: true });
     expect(tools.find(tool => tool.name === 'list_connections')?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
     expect(tools.some(tool => /approve|execute|javascript|navigate/.test(tool.name))).toBe(false);
     const bad = await sdk.callTool({ name: 'my_feed', arguments: { limit: 0, filter: { tags: [] } } });
@@ -105,6 +170,37 @@ describe('MCP Streamable HTTP with real TCP and official client SDK', () => {
     expect(JSON.parse((resource.contents[0] as { text: string }).text)[0].capabilities[0].input).toEqual(f.cap.input);
     const persisted = await new McpPinStore(f.db).list('client-0');
     expect(persisted).toMatchObject([{ id: pin.id, name: 'my_feed' }]);
+  });
+
+  it('validates pinned schemas independently across calls and schema updates with the same ID', async () => {
+    const f = await fixture();
+    f.cap.input = { ...f.cap.input, $id: 'urn:owngate:test:pinned-input' };
+    expect((await f.createPin()).status).toBe(201);
+    const { sdk } = await f.connect();
+    for (let index = 0; index < 2; index++) {
+      expect((await sdk.callTool({ name: 'my_feed', arguments: { limit: 2 } })).isError).not.toBe(true);
+    }
+    f.cap.input = { $id: 'urn:owngate:test:pinned-input', type: 'object', required: ['limit'],
+      properties: { limit: { type: 'string' } }, additionalProperties: false };
+    expect((await sdk.callTool({ name: 'my_feed', arguments: { limit: 2 } })).isError).toBe(true);
+    expect(f.dispatch).toHaveBeenCalledTimes(2);
+    expect((await sdk.callTool({ name: 'my_feed', arguments: { limit: 'current' } })).isError).not.toBe(true);
+    expect(f.dispatch).toHaveBeenCalledTimes(3);
+  });
+
+  it('isolates nested schema IDs from later pinned schemas', async () => {
+    const f = await fixture();
+    f.cap.input = { $id: 'urn:owngate:test:first', type: 'object',
+      definitions: { value: { $id: 'urn:owngate:test:second', type: 'string' } },
+      properties: { value: { $ref: 'urn:owngate:test:second' } }, required: ['value'] };
+    expect((await f.createPin()).status).toBe(201);
+    const { sdk } = await f.connect();
+    expect((await sdk.callTool({ name: 'my_feed', arguments: { value: 'first' } })).isError).not.toBe(true);
+    f.cap.input = { $id: 'urn:owngate:test:second', type: 'object',
+      properties: { child: { $ref: 'urn:owngate:test:second' } }, additionalProperties: false };
+    expect((await sdk.callTool({ name: 'my_feed', arguments: { child: {} } })).isError).not.toBe(true);
+    expect((await sdk.callTool({ name: 'my_feed', arguments: { child: 'invalid' } })).isError).toBe(true);
+    expect(f.dispatch).toHaveBeenCalledTimes(2);
   });
 
   it('advertises owngate resources, rejects unknown URIs and applies current grants on every read', async () => {
@@ -130,7 +226,7 @@ describe('MCP Streamable HTTP with real TCP and official client SDK', () => {
     expect(f.dispatch).not.toHaveBeenCalled();
   });
 
-  it('delivers tools/list_changed over GET SSE and removes stale grants and roles before discovery or call', async () => {
+  it('delivers tools/list_changed over GET SSE and removes stale grants before discovery or call', async () => {
     const f = await fixture();
     let notifications = 0;
     const { sdk } = await f.connect('token-0', () => { notifications++; });
@@ -144,10 +240,6 @@ describe('MCP Streamable HTTP with real TCP and official client SDK', () => {
     expect((await sdk.callTool({ name: 'my_feed', arguments: { limit: 1 } })).isError).toBe(true);
     expect(f.dispatch).not.toHaveBeenCalled();
     f.grants[0]!.capabilities = ['feed.list'];
-    f.cap.roles = ['admin'];
-    await f.controller.notifyChanged();
-    expect((await sdk.listTools()).tools.some(tool => tool.name === 'my_feed')).toBe(false);
-    f.connection.config['role'] = 'admin';
     await f.controller.notifyChanged();
     expect((await sdk.listTools()).tools.some(tool => tool.name === 'my_feed')).toBe(true);
     f.clients[0]!.revoked = true;
@@ -187,7 +279,11 @@ describe('MCP Streamable HTTP with real TCP and official client SDK', () => {
     const body = { client_id: 'client-0', name: 'test', connection_id: 'connection', capability_id: 'feed.list' };
     expect((await fetch(`${f.origin}/admin/mcp-tools`)).status).toBe(401);
     expect((await fetch(`${f.origin}/admin/mcp-tools`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-fixture-admin': 'yes' }, body: JSON.stringify(body) })).status).toBe(403);
-    expect((await f.createPin('query')).status).toBe(400);
+    expect((await f.createPin('invoke_capability')).status).toBe(400);
+    expect((await f.createPin('task_list')).status).toBe(400);
+    expect((await f.createPin('task_get')).status).toBe(400);
+    expect((await f.createPin('subscription_create')).status).toBe(400);
+    expect((await f.createPin('context_manage')).status).toBe(400);
     expect((await f.createPin('site_write', { capability_id: 'post.create' })).status).toBe(403);
     expect((await f.createPin('unknown_client', { client_id: 'no-such-client' })).status).toBe(403);
     const responses = await Promise.all(Array.from({ length: 12 }, (_, index) => f.createPin(`feed_${index}`)));
@@ -206,5 +302,199 @@ describe('MCP Streamable HTTP with real TCP and official client SDK', () => {
     expect((await sdk.listTools()).tools.filter(tool => tool.name.startsWith('feed_'))).toHaveLength(9);
     await transport.terminateSession();
     expect(transport.sessionId).toBeUndefined();
+  });
+
+  it('exposes the 16 orthogonal MCP tools, auto-derives subscription connector_id, and routes tasks via hasOperation without op_ prefix', async () => {
+    const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+    const client: Client = { id: 'client-ortho', label: 'Ortho AI', revoked: false, created_at: timestamp };
+    const connection: Connection = { id: 'conn-1', connector_id: 'demo-conn', label: 'Demo', config: {}, capability_states: { 'items.list': { status: 'supported' } }, created_at: timestamp, updated_at: timestamp };
+    const subscribableCap: Capability = {
+      ...capability,
+      id: 'items.list',
+      title: 'List Items',
+      subscribable: { format: 'feed-item/v1', min_interval_seconds: 60 },
+      input: { type: 'object', additionalProperties: false, properties: { limit: { type: 'integer' } } },
+    };
+    const durableCap: Capability = {
+      ...capability,
+      id: 'items.sync',
+      title: 'Sync Items',
+      kind: 'query',
+      effect: 'read',
+      execution: {
+        mode: 'durable', domain: 'sync', interaction: 'request', effect: 'read',
+        idempotency: 'none', cancel: 'local', concurrency: 'resource', runtime: 'fixture',
+        cache: null, retry: { max_attempts: 1, delay_ms: 100 }, features: [],
+      },
+      input: { type: 'object', properties: { cursor: { type: 'string' } } },
+    };
+    const services: InvokeServices = {
+      auth: {
+        getClient: token => token === hashToken('ortho-token') ? client : undefined,
+        getClientById: id => id === client.id ? client : undefined,
+        getGrants: () => [{ client_id: client.id, connection_id: connection.id, capabilities: ['items.list', 'items.sync'] }],
+      },
+      connections: { get: id => id === connection.id ? connection : undefined },
+      capabilities: {
+        get: (_connector, id) => id === 'items.list' ? subscribableCap : id === 'items.sync' ? durableCap : undefined,
+        list: () => [subscribableCap, durableCap],
+      },
+      dispatch: { dispatch: vi.fn(async () => ok({ text: 'sync ok' }, { connection_id: connection.id, connection_label: connection.label, capability_id: 'items.list', support: { status: 'supported' } })) },
+      audit: { append: vi.fn() },
+      cache: { get: () => undefined, set: () => {}, invalidate: () => {} },
+    };
+    const domainCall = vi.fn(async (_owner: string, command: Record<string, unknown>) => {
+      if (command['action'] === 'list') return [{ id: 'sub-1', kind: 'subscription' }, { id: 'ctx-1', kind: 'source' }];
+      if (command['action'] === 'read') return { id: command['resource_id'], kind: command['resource_id'] === 'sub-1' ? 'subscription' : 'source', data: {} };
+      if (command['action'] === 'events') return [{ cursor: 1, type: 'operation.success', data: { count: 1 }, at: Date.parse(timestamp) }];
+      return { ok: true, echoed: command };
+    });
+    const domainSubmitTask = vi.fn(async (_owner: string, command: Record<string, unknown>) => ({
+      task_id: 'custom_non_op_id', status: 'pending' as const, resource_id: (command['resource_id'] as string | undefined) ?? 'ctx-new',
+    }));
+    const domainService = {
+      hasOperation: vi.fn(async (id: string) => id === 'custom_non_op_id'),
+      taskCandidates: vi.fn(async () => []),
+      task: vi.fn(async (_owner: string, id: string) => ({
+        id, task_id: id, client_id: client.id, actor_kind: 'client' as const, actor_id: client.id,
+        connection_id: connection.id, capability_id: 'items.sync', input: {}, status: 'success' as const,
+        created_at: timestamp, attempts: 1, max_attempts: 1, result: null, cancellation: null,
+      })),
+      operationEvents: vi.fn(async () => [{ cursor: 7, type: 'operation.success', data: { ok: true }, at: Date.parse(timestamp) }]),
+      cancel: vi.fn(async () => ({ ok: true })),
+    };
+    const mockTasks = {
+      submit: vi.fn(async () => ({ task_id: 'tsk_async_1', status: 'pending' as const })),
+      authenticate: vi.fn(async () => {}),
+      candidates: vi.fn(async () => []),
+      adminCandidates: vi.fn(async () => []),
+      get: vi.fn(async (id: string) => ({
+        id, task_id: id, client_id: client.id, actor_kind: 'client' as const, actor_id: client.id,
+        connection_id: connection.id, capability_id: 'items.list', input: {}, status: 'success' as const,
+        created_at: timestamp, attempts: 1, max_attempts: 1, result: null, cancellation: null,
+      })),
+      events: vi.fn(async (id: string) => [{ id: 1, task_id: id, event: 'finished', detail: null, at: timestamp }]),
+      cancel: vi.fn(async (id: string) => ({
+        id, task_id: id, client_id: client.id, actor_kind: 'client' as const, actor_id: client.id,
+        connection_id: connection.id, capability_id: 'items.list', input: {}, status: 'cancelled' as const,
+        created_at: timestamp, attempts: 0, max_attempts: 1, result: null, cancellation: null,
+      })),
+    };
+    const mockActions = {
+      submit: vi.fn(async () => ({ id: 'prop-1', status: 'pending' })),
+      pause: vi.fn(async () => ({ paused: true })),
+    };
+
+    const app = Fastify();
+    cleanup.push(() => app.close());
+    await registerMcpRoutes(app, {
+      registry: {
+        getExecutionBinding: (_c, capId) => capId === 'items.sync' ? { kind: 'domain', definition_id: 'demo-conn', operation_id: 'items.sync' } : undefined,
+        getManifest: () => ({ compiled: { id: 'demo-conn', title: 'Demo Platform', version: '1.0.0', transport: 'http', capabilities: {}, executionBindings: {} } }),
+      },
+      services,
+      invokeOpts: { hashToken, redactOutput: v => v },
+      tasks: mockTasks as unknown as import('../src/tasks/service.js').TaskService,
+      domains: { call: domainCall, submitTask: domainSubmitTask, service: domainService },
+      actions: mockActions as unknown as import('../src/actions/service.js').ActionService,
+    });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const address = app.server.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP address');
+    const sdk = new McpClient({ name: 'ortho-client', version: '1.0.0' });
+    cleanup.push(() => sdk.close());
+    await sdk.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/mcp`), {
+      requestInit: { headers: { authorization: 'Bearer ortho-token' } },
+    }));
+
+    const listed = (await sdk.listTools()).tools;
+    expect(listed.map(t => t.name)).toEqual([
+      'list_connections', 'list_capabilities', 'describe_capability',
+      'invoke_capability', 'query_many',
+      'task_list', 'task_get', 'task_cancel', 'task_reconcile',
+      'context_manage',
+      'subscription_list', 'subscription_read', 'subscription_create', 'subscription_manage',
+      'propose_action', 'pause_actions',
+    ]);
+    expect(listed).toHaveLength(16);
+
+    const conns = await sdk.callTool({ name: 'list_connections', arguments: {} }) as CallToolResult;
+    expect(conns.structuredContent).toMatchObject({ connections: [{ id: 'conn-1', connector_id: 'demo-conn', connector_title: 'Demo Platform' }] });
+
+    const caps = await sdk.callTool({ name: 'list_capabilities', arguments: { connection_id: 'conn-1' } }) as CallToolResult;
+    expect((caps.structuredContent!['capabilities'] as Array<Record<string, unknown>>)[0]).toMatchObject({
+      id: 'items.list', subscribable: { format: 'feed-item/v1', min_interval_seconds: 60 },
+    });
+
+    const asyncCall = await sdk.callTool({ name: 'invoke_capability', arguments: { connection_id: 'conn-1', capability_id: 'items.list', async: true } }) as CallToolResult;
+    expect(asyncCall.structuredContent).toEqual({ task_id: 'tsk_async_1', status: 'pending' });
+    expect(mockTasks.submit).toHaveBeenCalledOnce();
+
+    const nonDurableWithResource = await sdk.callTool({ name: 'invoke_capability', arguments: { connection_id: 'conn-1', capability_id: 'items.list', resource_id: 'ctx-1' } }) as CallToolResult;
+    expect(nonDurableWithResource.isError).toBe(true);
+    expect((nonDurableWithResource.structuredContent!['error'] as { code: string }).code).toBe('INVALID_PARAMS');
+
+    // task_get with non-op_ ID routes via hasOperation + includes normalized events
+    const taskWithEvents = await sdk.callTool({ name: 'task_get', arguments: { task_id: 'custom_non_op_id', include_events: true, after: 0 } }) as CallToolResult;
+    expect(taskWithEvents.isError).not.toBe(true);
+    expect(domainService.hasOperation).toHaveBeenCalledWith('custom_non_op_id');
+    expect(taskWithEvents.structuredContent).toMatchObject({
+      id: 'custom_non_op_id',
+      events: [{ id: 7, task_id: 'custom_non_op_id', event: 'operation.success', detail: { ok: true } }],
+    });
+
+    // task_reconcile routes to domains.call
+    const reconciled = await sdk.callTool({ name: 'task_reconcile', arguments: { task_id: 'custom_non_op_id', action: 'reconcile' } }) as CallToolResult;
+    expect(reconciled.isError).not.toBe(true);
+    expect(domainCall).toHaveBeenCalledWith(client.id, { action: 'reconcile', operation_id: 'custom_non_op_id' });
+
+    // context_manage filters out subscriptions on list, supports read/events, and rejects removed open action
+    const contexts = await sdk.callTool({ name: 'context_manage', arguments: { action: 'list' } }) as CallToolResult;
+    expect(contexts.structuredContent).toEqual({ contexts: [{ id: 'ctx-1', kind: 'source' }] });
+    const contextRead = await sdk.callTool({ name: 'context_manage', arguments: { action: 'read', resource_id: 'ctx-1' } }) as CallToolResult;
+    expect(contextRead.isError).not.toBe(true);
+    expect(domainCall).toHaveBeenCalledWith(client.id, { action: 'read', resource_id: 'ctx-1' });
+    const removedOpen = await sdk.callTool({ name: 'context_manage', arguments: { action: 'open', connection_id: 'conn-1', label: 'Session' } }) as CallToolResult;
+    expect(removedOpen.isError).toBe(true);
+
+    // subscription_list & subscription_read
+    const subs = await sdk.callTool({ name: 'subscription_list', arguments: {} }) as CallToolResult;
+    expect(subs.structuredContent).toEqual({ subscriptions: [{ id: 'sub-1', kind: 'subscription' }] });
+    const badRead = await sdk.callTool({ name: 'subscription_read', arguments: { subscription_id: 'ctx-1' } }) as CallToolResult;
+    expect(badRead.isError).toBe(true);
+
+    // subscription_create auto-derives connector_id and maps capability_id -> operation
+    const created = await sdk.callTool({
+      name: 'subscription_create',
+      arguments: { label: 'My Feed', sources: [{ connection_id: 'conn-1', capability_id: 'items.list', config: { limit: 10 } }], interval_ms: 60_000 },
+    }) as CallToolResult;
+    expect(created.isError).not.toBe(true);
+    expect(domainCall).toHaveBeenCalledWith(client.id, {
+      action: 'subscribe',
+      label: 'My Feed',
+      interval_ms: 60_000,
+      sources: [{ connection_id: 'conn-1', connector_id: 'demo-conn', operation: 'items.list', config: { limit: 10 } }],
+    });
+
+    // subscription_create rejects ungranted connection without leaking connector_id
+    const forbiddenSub = await sdk.callTool({
+      name: 'subscription_create',
+      arguments: { sources: [{ connection_id: 'ungranted-conn', capability_id: 'items.list' }] },
+    }) as CallToolResult;
+    expect(forbiddenSub.isError).toBe(true);
+    expect((forbiddenSub.structuredContent!['error'] as { code: string }).code).toBe('CONNECTION_FORBIDDEN');
+
+    // subscription_manage normalizes patch.sources and supports revoke_feed without subscription_id
+    await sdk.callTool({
+      name: 'subscription_manage',
+      arguments: { subscription_id: 'sub-1', action: 'update', patch: { sources: [{ connection_id: 'conn-1', capability_id: 'items.list' }] } },
+    });
+    expect(domainCall).toHaveBeenCalledWith(client.id, {
+      action: 'update_subscription',
+      resource_id: 'sub-1',
+      patch: { sources: [{ connection_id: 'conn-1', connector_id: 'demo-conn', operation: 'items.list' }] },
+    });
+    await sdk.callTool({ name: 'subscription_manage', arguments: { action: 'revoke_feed', token_id: 'tok-1' } });
+    expect(domainCall).toHaveBeenCalledWith(client.id, { action: 'revoke_feed', token_id: 'tok-1' });
   });
 });

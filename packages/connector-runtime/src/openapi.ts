@@ -1,5 +1,6 @@
 import { parseDocument } from 'yaml';
 import { loadManifest, type CompiledConnector } from './loader.js';
+import { readSchemaComponents, resolveSchemaRefs, schemaChildLocation, type SchemaLocation } from './schema-ref.js';
 
 export interface ExtensionOperation { id: string; title: string; method: string; path: string; eligible: boolean; reason: string }
 export interface ExtensionDraft {
@@ -10,15 +11,55 @@ const METHODS = new Set(['get', 'head', 'post', 'put', 'patch', 'delete', 'optio
 const WRITE_WORD = /(?:^|[\/?&=_ .\-])(?:add|create|update|delete|remove|send|publish|buy|purchase|checkout|set|save|reset|revoke|rotate|transfer|trigger|execute|run|flush|clear|disable|enable|test|refresh|sync|login|logout|upload|notify)(?:$|[\/?&=_ .\-])/i;
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 function object(value: unknown, name: string): Record<string, unknown> { if (!isObject(value)) throw new Error(`${name} 必须是对象`); return value; }
-function walk(value: unknown, depth = 0): void {
+type SourceLocation = SchemaLocation | 'document' | 'plugin' | 'plugin-connector' | 'manifest' | 'manifest-components'
+  | 'manifest-http' | 'capabilities' | 'capability' | 'output' | 'output-field' | 'request'
+  | 'openapi' | 'components' | 'paths' | 'path' | 'operation' | 'parameters' | 'parameter-map' | 'parameter'
+  | 'responses' | 'response' | 'bodies' | 'body' | 'content' | 'media' | 'examples' | 'example' | 'links' | 'link';
+const MAP_CHILD: Partial<Record<SourceLocation, SourceLocation>> = {
+  map: 'schema', output: 'output-field', paths: 'path', 'parameter-map': 'parameter', responses: 'response',
+  bodies: 'body', content: 'media', examples: 'example', links: 'link',
+};
+const ARRAY_CHILD: Partial<Record<SourceLocation, SourceLocation>> = {
+  array: 'schema', capabilities: 'capability', parameters: 'parameter',
+};
+const SOURCE_FIELDS: Partial<Record<SourceLocation, Readonly<Record<string, SourceLocation>>>> = {
+  plugin: { connector: 'plugin-connector' }, 'plugin-connector': { definition: 'manifest' },
+  manifest: { components: 'manifest-components', capabilities: 'capabilities', http: 'manifest-http', config: 'map' },
+  'manifest-components': { schemas: 'map' }, 'manifest-http': { headers: 'data' },
+  capability: { input: 'schema', output: 'output', request: 'request' }, 'output-field': { schema: 'schema' }, request: { query: 'data' },
+  openapi: { components: 'components', paths: 'paths' },
+  components: { schemas: 'map', parameters: 'parameter-map', headers: 'parameter-map', responses: 'responses',
+    requestBodies: 'bodies', examples: 'examples', links: 'links' },
+  path: { parameters: 'parameters' }, operation: { parameters: 'parameters', responses: 'responses', requestBody: 'body' },
+  parameter: { schema: 'schema', content: 'content', example: 'data', examples: 'examples' },
+  response: { content: 'content', headers: 'parameter-map', links: 'links' }, body: { content: 'content' },
+  media: { schema: 'schema', example: 'data', examples: 'examples' }, example: { value: 'data' },
+  link: { requestBody: 'data', parameters: 'data' },
+};
+function sourceChildLocation(location: SourceLocation, key: string, value: unknown): SourceLocation {
+  if (location === 'schema') return schemaChildLocation(key, value);
+  if (location === 'data') return 'data';
+  if (location === 'dependencies') return Array.isArray(value) ? 'data' : 'schema';
+  const mapped = MAP_CHILD[location];
+  if (mapped) return mapped;
+  if (location === 'path' && METHODS.has(key.toLowerCase())) return 'operation';
+  const fields = SOURCE_FIELDS[location];
+  return fields && Object.hasOwn(fields, key) ? fields[key]! : 'document';
+}
+// Roles follow each occurrence, so YAML aliases cannot change another path's reference rules.
+function walk(value: unknown, location: SourceLocation, depth = 0): void {
   if (depth > 24) throw new Error('文档结构最多嵌套 24 层');
   if (typeof value === 'string' && value.length > 32000) throw new Error('单个字段过长');
-  if (Array.isArray(value)) { if (value.length > 200) throw new Error('列表最多 200 项'); for (const entry of value) walk(entry, depth + 1); }
-  else if (isObject(value)) for (const [key, entry] of Object.entries(value)) {
+  if (Array.isArray(value)) {
+    if (value.length > 200) throw new Error('列表最多 200 项');
+    for (const entry of value) walk(entry, ARRAY_CHILD[location] ?? location, depth + 1);
+  } else if (isObject(value)) for (const [key, entry] of Object.entries(value)) {
     if (BAD_KEY.has(key)) throw new Error('内容包含不允许的对象键');
     if (['x-code', 'x-javascript', 'x-script', 'adapter_code'].includes(key.toLowerCase())) throw new Error('不支持 JavaScript 或可执行脚本');
-    if (key === '$ref' && (typeof entry !== 'string' || !entry.startsWith('#/components/schemas/'))) throw new Error('只允许本地 #/components/schemas 引用，不读取远程或文件引用');
-    walk(entry, depth + 1);
+    if (key === '$ref' && location !== 'data' && location !== 'dependencies' && !MAP_CHILD[location]
+      && (typeof entry !== 'string' || !entry.startsWith('#/components/schemas/')))
+      throw new Error('只允许本地 #/components/schemas 引用，不读取远程或文件引用');
+    walk(entry, sourceChildLocation(location, key, entry), depth + 1);
   }
 }
 export function parseExtensionSource(source: string): Record<string, unknown> {
@@ -27,46 +68,49 @@ export function parseExtensionSource(source: string): Record<string, unknown> {
   if (doc.errors.length || doc.warnings.length) throw new Error('YAML / JSON 无效、包含重复字段或不支持的标签');
   let parsed: unknown;
   try { parsed = doc.toJS({ maxAliasCount: 20 }); } catch { throw new Error('YAML 别名过多或循环引用'); }
-  walk(parsed);
-  return object(parsed, '导入内容');
+  const root = object(parsed, '导入内容');
+  walk(root, root['openapi'] !== undefined ? 'openapi' : isObject(root['connector']) ? 'plugin' : 'manifest');
+  return root;
 }
 function safeId(value: unknown): string {
-  if (typeof value !== 'string' || !/^[a-z][a-z0-9_-]{2,63}$/.test(value)) throw new Error('连接器 ID 需要 3 到 64 个小写字母、数字、下划线或短横线，且以字母开头');
+  if (typeof value !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(value)) throw new Error('连接器 ID 需要 1 到 64 个小写字母、数字、下划线或短横线，且以字母开头');
   return value;
 }
-function cleanSchema(raw: unknown, root: Record<string, unknown>, seen: Set<string> = new Set(), depth = 0): Record<string, unknown> {
+function cleanSchema(raw: unknown, root: Record<string, unknown>, depth = 0): Record<string, unknown> {
   if (depth > 8) throw new Error('解析后的 schema 最多嵌套 8 层');
-  const source = object(raw, 'schema');
-  if (source['$ref'] !== undefined) {
-    const ref = String(source['$ref']);
-    if (!/^#\/components\/schemas\/[A-Za-z0-9_.-]+$/.test(ref) || seen.has(ref)) throw new Error('schema 引用不受支持或存在循环');
-    const schemas = object(object(root['components'], 'components')['schemas'], 'schemas');
-    return cleanSchema(schemas[ref.split('/').at(-1)!], root, new Set([...seen, ref]), depth + 1);
-  }
+  const components = root['components'];
+  const schemas = isObject(components) && isObject(components['schemas']) ? components['schemas'] : {};
+  const source = depth === 0 ? resolveSchemaRefs(object(raw, 'schema'), schemas) : object(raw, 'schema');
   if (source['oneOf'] || source['anyOf'] || source['allOf'] || source['not'] || source['patternProperties'] || source['additionalProperties'] === true || isObject(source['additionalProperties'])) throw new Error('此版本不支持组合 schema 或动态对象，请先简化定义');
   const allowed = new Set(['$ref', 'type', 'title', 'description', 'enum', 'default', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems', 'x-sensitivity', 'x-unit', 'x-secret', 'writeOnly', 'readOnly', 'format', 'example', 'examples', 'deprecated', 'xml', 'externalDocs', 'nullable', 'properties', 'required', 'additionalProperties', 'items']);
   if (Object.keys(source).some((key) => !allowed.has(key) && !key.startsWith('x-'))) throw new Error('schema 包含暂不支持的约束，请先简化定义');
+  if (source['nullable'] !== undefined && typeof source['nullable'] !== 'boolean') throw new Error('schema nullable 必须是布尔值');
+  for (const key of ['exclusiveMinimum', 'exclusiveMaximum']) {
+    const value = source[key];
+    const bound = source[key === 'exclusiveMinimum' ? 'minimum' : 'maximum'];
+    if (value !== undefined && (typeof value !== 'boolean' && typeof value !== 'number' || value === true && typeof bound !== 'number')) throw new Error(`schema ${key} 必须是数值或带对应数值边界的布尔值`);
+  }
   let type = source['type'];
   let nullable = source['nullable'] === true;
   if (Array.isArray(type) && type.length === 2 && type.includes('null')) { nullable = true; type = type.find((entry) => entry !== 'null'); }
-  if (!type && source['properties']) type = 'object';
-  if (!['string', 'integer', 'number', 'boolean', 'object', 'array'].includes(String(type))) throw new Error('schema 需要明确的受支持 type');
+  if (type === undefined && source['properties']) type = 'object';
+  if (typeof type !== 'string' || !['string', 'integer', 'number', 'boolean', 'object', 'array'].includes(type)) throw new Error('schema 需要明确的受支持 type');
   const result: Record<string, unknown> = { type: nullable ? [type, 'null'] : type };
-  for (const key of ['title', 'description', 'format', 'enum', 'default', 'minimum', 'maximum', 'multipleOf', 'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems', 'x-sensitivity', 'x-unit', 'x-secret', 'x-untrusted', 'x-scope', 'x-dimension', 'x-unknown-reason', 'writeOnly']) if (source[key] !== undefined) result[key] = source[key];
+  for (const key of ['title', 'description', 'format', 'enum', 'default', 'minimum', 'maximum', 'multipleOf', 'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems', 'x-sensitivity', 'x-unit', 'x-units', 'x-secret', 'x-untrusted', 'x-scope', 'x-dimension', 'x-unknown-reason', 'x-enum-labels', 'writeOnly', 'readOnly']) if (source[key] !== undefined) result[key] = source[key];
   for (const [flag, bound] of [['exclusiveMinimum', 'minimum'], ['exclusiveMaximum', 'maximum']]) {
     if (typeof source[flag!] === 'number') result[flag!] = source[flag!];
     else if (source[flag!] === true && typeof source[bound!] === 'number') { result[flag!] = source[bound!]; delete result[bound!]; }
   }
   if (type === 'object') {
     const properties = object(source['properties'] ?? {}, 'properties');
-    result['properties'] = Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, cleanSchema(value, root, seen, depth + 1)]));
+    result['properties'] = Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, cleanSchema(value, root, depth + 1)]));
     result['additionalProperties'] = false;
     if (source['required'] !== undefined) {
       if (!Array.isArray(source['required']) || !source['required'].every((entry) => typeof entry === 'string' && Object.hasOwn(properties, entry))) throw new Error('required 必须引用已声明字段');
       result['required'] = [...new Set(source['required'])];
     }
   }
-  if (type === 'array') result['items'] = cleanSchema(source['items'], root, seen, depth + 1);
+  if (type === 'array') result['items'] = cleanSchema(source['items'], root, depth + 1);
   return result;
 }
 function safeRead(method: string, path: string, operation: Record<string, unknown>): { eligible: boolean; reason: string } {
@@ -88,7 +132,9 @@ function manifestDraft(raw: Record<string, unknown>): ExtensionDraft {
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash || url.search) throw new Error('站点 URL 必须是不含凭据、查询和片段的 HTTP 地址');
   };
   if (raw['access'] !== 'browser' && !http) throw new Error('HTTP 连接器需要声明 http.base');
-  const config = raw['config'] === undefined ? {} : object(raw['config'], 'config');
+  const config = raw['config'] === undefined ? {} : resolveSchemaRefs(
+    { properties: object(raw['config'], 'config') }, readSchemaComponents(raw['components']),
+  )['properties'] as Record<string, unknown>;
   for (const [name, rawField] of Object.entries(config)) {
     const field = object(rawField, 'config field');
     if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name) || !['string', 'number', 'integer', 'boolean'].includes(String(field['type']))) throw new Error('连接配置只支持有明确类型的单值字段');
@@ -117,7 +163,8 @@ function manifestDraft(raw: Record<string, unknown>): ExtensionDraft {
     if (typeof capability['id'] !== 'string' || !/^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(capability['id'])) throw new Error('能力 ID 需要以字母开头，并且只含字母、数字、点、下划线或短横线，最多 128 字符');
     if (['adapter', 'code', 'script', 'javascript'].some((key) => capability[key] !== undefined)) throw new Error('不支持代码适配器');
     if (Object.keys(request).some((key) => !['method', 'path', 'query'].includes(key))) throw new Error('request 只支持 method、path 和单值 query 参数');
-    const method = String(request['method']).toUpperCase(); const path = String(request['path']);
+    if (typeof request['method'] !== 'string' || typeof request['path'] !== 'string') throw new Error('request.method 和 request.path 必须是字符串');
+    const method = request['method'].toUpperCase(); const path = request['path'];
     if (!METHODS.has(method.toLowerCase())) throw new Error('HTTP method 不受支持');
     if (!path.startsWith('/') || path.startsWith('//') || /[\\\r\n\0#]/.test(path) || path.length > 2000 || /\{\{(?:secret|config)\./.test(path)) throw new Error('请求路径必须是同源的绝对路径，不能包含凭据模板');
     if (/[{}]/.test(path.replace(/\{\{input\.[A-Za-z0-9_]+\}\}/g, '')) || /[?&](?:access_token|token|secret|password|api[-_]?key)=/i.test(path)) throw new Error('路径模板或查询字符串凭据不受支持');
@@ -151,7 +198,6 @@ function manifestDraft(raw: Record<string, unknown>): ExtensionDraft {
   const compiled = loadManifest(JSON.stringify(manifest));
   // Persist the same normalized declarations that the runtime will execute.
   // Optional blocks stay absent for existing drafts, preserving their hashes.
-  if (compiled.views !== undefined) manifest['views'] = compiled.views;
   if (compiled.verification !== undefined) manifest['verification'] = compiled.verification;
   for (const cap of Object.values(compiled.capabilities)) cap.support = { status: 'disabled', reason: '导入草稿尚未选择启用' };
   return { id, title: compiled.title, version: compiled.version, compiled, manifest, operations };
@@ -160,10 +206,9 @@ function manifestDraft(raw: Record<string, unknown>): ExtensionDraft {
 export function compileExtension(source: string, format: 'manifest' | 'openapi', requestedId?: string): ExtensionDraft {
   const raw = parseExtensionSource(source);
   if (format === 'manifest') {
-    if (JSON.stringify(raw).includes('"$ref"')) throw new Error('原生清单需要展开 schema 引用后导入');
     return manifestDraft({ ...raw, ...(requestedId ? { connector: requestedId } : {}) });
   }
-  if (!/^3\.0\./.test(String(raw['openapi'] ?? ''))) throw new Error('当前只支持 OpenAPI 3.0，其他版本请转换后导入');
+  if (typeof raw['openapi'] !== 'string' || !/^3\.0\./.test(raw['openapi'])) throw new Error('当前只支持 OpenAPI 3.0，其他版本请转换后导入');
   const info = object(raw['info'], 'info'); const id = safeId(requestedId);
   const servers = raw['servers']; const server = Array.isArray(servers) ? servers[0] : undefined;
   const serverUrl = isObject(server) ? server['url'] : undefined;
@@ -179,20 +224,22 @@ export function compileExtension(source: string, format: 'manifest' | 'openapi',
     if (Object.hasOwn(extra, 'base_url')) throw new Error('x-owngate-config 不能覆盖自动生成的 base_url');
     manifest['config'] = { ...(manifest['config'] as Record<string, unknown>), ...extra };
   }
-  if (raw['x-owngate-views'] !== undefined) manifest['views'] = raw['x-owngate-views'];
   if (raw['x-owngate-verification'] !== undefined) manifest['verification'] = raw['x-owngate-verification'];
   const schemes = isObject(raw['components']) && isObject(raw['components']['securitySchemes']) ? raw['components']['securitySchemes'] : {};
   const secrets: Record<string, unknown> = {}; const headers: Record<string, string> = {};
+  let authType: 'bearer' | 'api_key' | undefined;
   const security = raw['security'];
   const applySecurity = (securityValue: unknown) => {
-    if (!Array.isArray(securityValue) || !securityValue.length) return;
+    if (securityValue === undefined) return;
+    if (!Array.isArray(securityValue)) throw new Error('OpenAPI security 必须是数组');
+    if (!securityValue.length) return;
     if (securityValue.length > 1) throw new Error('当前不支持多组选一的认证，请保留一组');
     const names = Object.keys(object(securityValue[0], 'security'));
     if (names.length > 1) throw new Error('当前每个连接器只支持一种认证');
     for (const name of names) {
       const scheme = object(schemes[name], 'security scheme');
-      if (scheme['type'] === 'http' && String(scheme['scheme']).toLowerCase() === 'bearer') { secrets['access_token'] = { type: 'string', secret: true, label: '访问令牌' }; headers['Authorization'] = 'Bearer {{secret.access_token}}'; }
-      else if (scheme['type'] === 'apiKey' && scheme['in'] === 'header' && typeof scheme['name'] === 'string') { secrets['api_key'] = { type: 'string', secret: true, label: 'API 密钥' }; headers[scheme['name']] = '{{secret.api_key}}'; }
+      if (scheme['type'] === 'http' && typeof scheme['scheme'] === 'string' && scheme['scheme'].toLowerCase() === 'bearer') { authType = 'bearer'; secrets['access_token'] = { type: 'string', secret: true, label: '访问令牌' }; headers['Authorization'] = 'Bearer {{secret.access_token}}'; }
+      else if (scheme['type'] === 'apiKey' && scheme['in'] === 'header' && typeof scheme['name'] === 'string') { authType = 'api_key'; secrets['api_key'] = { type: 'string', secret: true, label: 'API 密钥' }; headers[scheme['name']] = '{{secret.api_key}}'; }
       else throw new Error('仅支持 Bearer 或请求头 API Key 认证，不支持 Cookie、查询字符串凭据或 OAuth 流程');
     }
   };
@@ -239,7 +286,7 @@ export function compileExtension(source: string, format: 'manifest' | 'openapi',
         ...(operation['x-owngate-presentation'] !== undefined ? { presentation: operation['x-owngate-presentation'] } : {}) });
     }
   }
-  if (Object.keys(secrets).length) { manifest['auth'] = { type: 'bearer', fields: secrets }; (manifest['http'] as Record<string, unknown>)['headers'] = headers; }
+  if (Object.keys(secrets).length) { manifest['auth'] = { type: authType, fields: secrets }; (manifest['http'] as Record<string, unknown>)['headers'] = headers; }
   manifest['capabilities'] = definitions;
   return manifestDraft(manifest);
 }

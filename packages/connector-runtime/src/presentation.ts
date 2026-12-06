@@ -25,30 +25,96 @@ function pathParts(value: unknown, context: string): string[] {
   return parts;
 }
 
-function atSchema(root: JSONSchema, path: unknown, context: string): JSONSchema {
-  let current = root;
+/** Mark nodes inside nested resources so document-local resolution cannot misbind them. */
+function nestedResourceNodes(document: JSONSchema): WeakSet<object> {
+  const scoped = new WeakSet<object>();
+  const visited = new WeakSet<object>();
+  function visit(value: unknown, nested: boolean): void {
+    if (value === null || typeof value !== 'object') return;
+    const inResource = nested || (value !== document && Object.hasOwn(value, '$id'));
+    if (inResource ? scoped.has(value) : visited.has(value)) return;
+    if (!inResource) visited.add(value);
+    if (inResource) scoped.add(value);
+    if (!isObject(value)) return;
+    for (const keyword of ['properties', 'patternProperties', 'definitions', '$defs', 'dependentSchemas']) {
+      const map = value[keyword];
+      if (isObject(map)) for (const child of Object.values(map)) visit(child, inResource);
+    }
+    const dependencies = value['dependencies'];
+    if (isObject(dependencies)) for (const child of Object.values(dependencies)) {
+      if (!Array.isArray(child)) visit(child, inResource);
+    }
+    for (const keyword of ['items', 'additionalItems', 'additionalProperties', 'contains', 'propertyNames', 'not', 'if', 'then', 'else', 'unevaluatedProperties', 'unevaluatedItems']) {
+      const child = value[keyword];
+      if (Array.isArray(child)) for (const item of child) visit(item, inResource);
+      else visit(child, inResource);
+    }
+    for (const keyword of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
+      const children = value[keyword];
+      if (Array.isArray(children)) for (const child of children) visit(child, inResource);
+    }
+  }
+  visit(document, false);
+  return scoped;
+}
+
+/** Resolve document-local JSON pointers; nested resource scopes are unsupported. */
+function resolveSchema(schema: JSONSchema, document: JSONSchema, context: string, scoped: WeakSet<object>): JSONSchema {
+  let current = schema;
+  if (scoped.has(current)) throw new Error(`${context}: nested $id schema scopes are unsupported`);
+  const seen = new Set<JSONSchema>();
+  while (Object.hasOwn(current, '$ref')) {
+    if (seen.has(current) || seen.size >= 64) throw new Error(`${context}: cyclic or excessive schema references`);
+    seen.add(current);
+    const ref = current['$ref'];
+    if (typeof ref !== 'string' || (ref !== '#' && !ref.startsWith('#/'))) throw new Error(`${context}: only root-local schema references are supported`);
+    let target: unknown = document;
+    let pointer: string;
+    try { pointer = decodeURIComponent(ref.slice(1)); }
+    catch { throw new Error(`${context}: invalid schema reference`); }
+    for (const token of pointer === '' ? [] : pointer.slice(1).split('/')) {
+      if (/~(?:[^01]|$)/.test(token)) throw new Error(`${context}: invalid schema reference`);
+      const key = token.replace(/~1/g, '/').replace(/~0/g, '~');
+      if (Array.isArray(target)) {
+        if (!/^(0|[1-9][0-9]*)$/.test(key) || !Object.hasOwn(target, key)) throw new Error(`${context}: unresolved schema reference`);
+        target = target[Number(key)];
+      } else {
+        if (!isObject(target) || !Object.hasOwn(target, key)) throw new Error(`${context}: unresolved schema reference`);
+        target = target[key];
+      }
+    }
+    if (!isObject(target)) throw new Error(`${context}: reference must resolve to an object schema`);
+    current = target;
+    if (scoped.has(current)) throw new Error(`${context}: nested $id schema scopes are unsupported`);
+  }
+  return current;
+}
+
+function atSchema(root: JSONSchema, path: unknown, context: string, document: JSONSchema, scoped: WeakSet<object>): JSONSchema {
+  let current = resolveSchema(root, document, context, scoped);
   for (const part of pathParts(path, context)) {
     const properties = current['properties'];
     if (!isObject(properties) || !Object.hasOwn(properties, part) || !isObject(properties[part])) {
       throw new Error(`${context}: path must reference a declared output field`);
     }
-    current = properties[part];
+    current = resolveSchema(properties[part], document, context, scoped);
   }
   return current;
 }
 
 function schemaTypes(schema: JSONSchema): unknown[] {
   const value = schema['type'];
-  return Array.isArray(value) ? value.filter(type => type !== 'null') : [value];
+  const types = Array.isArray(value) ? value.filter(type => type !== 'null') : [value];
+  return types.length ? types : [undefined];
 }
 
-function fields(value: unknown, root: JSONSchema, context: string): PresentationField[] {
+function fields(value: unknown, root: JSONSchema, context: string, document: JSONSchema, scoped: WeakSet<object>): PresentationField[] {
   if (!Array.isArray(value) || !value.length || value.length > 12) throw new Error(`${context}: needs 1–12 fields`);
   const seen = new Set<string>();
   return value.map((raw, index) => {
     const name = `${context}[${index}]`, field = object(raw, name);
     keys(field, ['path', 'label', 'format', 'prominent'], name);
-    const schema = atSchema(root, field['path'], name);
+    const schema = atSchema(root, field['path'], name, document, scoped);
     const path = field['path'] as string;
     const canonical = pathParts(path, name).join('.');
     if (seen.has(canonical)) throw new Error(`${name}: duplicate field binding`);
@@ -77,16 +143,17 @@ export function compilePresentation(value: unknown, output: JSONSchema, context 
   const type = input['type'] as ResultPresentation['type'];
   const maxRows = input['max_rows'];
   if (maxRows !== undefined && (typeof maxRows !== 'number' || !Number.isInteger(maxRows) || maxRows < 1 || maxRows > 20)) throw new Error(`${context}: max_rows must be an integer from 1 to 20`);
+  const scoped = nestedResourceNodes(output);
   let itemSchema: JSONSchema | undefined;
   if (ARRAY_VIEWS.has(type)) {
-    const array = atSchema(output, input['items'], `${context}.items`);
+    const array = atSchema(output, input['items'], `${context}.items`, output, scoped);
     if (!schemaTypes(array).includes('array') || !isObject(array['items'])) throw new Error(`${context}.items: binding must be an array with a declared item schema`);
-    itemSchema = array['items'];
+    itemSchema = resolveSchema(array['items'], output, `${context}.items`, scoped);
   } else if (input['items'] !== undefined) throw new Error(`${context}: items is only supported by table, list and feed`);
   if (input['fields'] !== undefined && type !== 'stats' && type !== 'list') throw new Error(`${context}: fields is only supported by stats and list`);
   if (input['columns'] !== undefined && type !== 'table') throw new Error(`${context}: columns is only supported by table`);
-  const boundFields = input['fields'] === undefined ? undefined : fields(input['fields'], type === 'list' ? itemSchema! : output, `${context}.fields`);
-  const boundColumns = input['columns'] === undefined ? undefined : fields(input['columns'], itemSchema!, `${context}.columns`);
+  const boundFields = input['fields'] === undefined ? undefined : fields(input['fields'], type === 'list' ? itemSchema! : output, `${context}.fields`, output, scoped);
+  const boundColumns = input['columns'] === undefined ? undefined : fields(input['columns'], itemSchema!, `${context}.columns`, output, scoped);
   return { type, ...(ARRAY_VIEWS.has(type) ? { items: input['items'] as string } : {}),
     ...(boundFields ? { fields: boundFields } : {}), ...(boundColumns ? { columns: boundColumns } : {}),
     ...(maxRows !== undefined ? { max_rows: maxRows as number } : {}) };

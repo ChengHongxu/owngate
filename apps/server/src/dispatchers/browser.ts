@@ -10,8 +10,9 @@ import { err, fail, ok, CODE_CLASSIFICATION } from '@owngate/core';
 import type { BrowserClient, CheckRequest } from '../browser-client.js';
 import type { EgressPolicy } from '../browser-client.js';
 import { executionDiagnosticsEnabled, recordWorkerDiagnostics } from '../execution-trace.js';
+import { projectPluginResult } from '../plugin-result.js';
 
-const DEFAULT_DEADLINE_MS = 30_000;
+const DEFAULT_DEADLINE_MS = 45_000;
 
 // ── Dispatcher ─────────────────────────────────────────────────────────────
 
@@ -21,6 +22,10 @@ export async function dispatchBrowser(
   capability: Capability,
   input: unknown,
   policy?: EgressPolicy,
+  trustedBinding?: string,
+  pluginRuntime?: import('@owngate/connector-runtime').BrowserPluginDescriptor,
+  sanitize: (data: unknown) => unknown = data => data,
+  signal?: AbortSignal,
 ): Promise<ResultEnvelope> {
   const execId = randomUUID();
   const source = {
@@ -31,6 +36,8 @@ export async function dispatchBrowser(
   };
 
   const req: CheckRequest = {
+    ...(trustedBinding ? { trusted_binding: trustedBinding } : {}),
+    ...(pluginRuntime ? { plugin_runtime: pluginRuntime } : {}),
     connection_id: connection.id,
     exec_id: execId,
     capability: capability.id,
@@ -43,8 +50,11 @@ export async function dispatchBrowser(
 
   let result: Awaited<ReturnType<BrowserClient['check']>>;
   try {
-    result = await browserClient.check(req);
+    signal?.throwIfAborted();
+    result = await browserClient.check(req, signal);
+    signal?.throwIfAborted();
   } catch (e) {
+    if (signal?.aborted) return fail(err('CAPABILITY_DISABLED', 'Execution was cancelled locally; the upstream may still be running'), source);
     // §13.1 error mapping: transport-layer failures map to ErrorCode based on
     // error type (timeout/abort → UPSTREAM_TIMEOUT; connection refused/network
     // → BROWSER_UNAVAILABLE). String matching from old code is removed.
@@ -81,6 +91,8 @@ export async function dispatchBrowser(
       ...(Object.keys(details).length ? { details } : {}),
     }), source, { warnings });
   }
+
+  if (pluginRuntime) return projectPluginResult(result.data, capability, source, sanitize);
 
   const envelope = ok(result.data, source, {
     ...(result.fields ? { fields: result.fields } : {}),

@@ -8,5 +8,6 @@
     "build": "echo 'no build step — pure JS'",
     "test": "node --test src/main.test.js"
   },
+  "dependencies": { "@owngate/network-policy": "workspace:*" },
   "engines": { "node": ">=24.0.0" }
 }

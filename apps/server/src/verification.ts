@@ -1,6 +1,7 @@
 import { err, fail, validateCapabilityInput, type Capability, type Connection, type InvocationResultContext, type InvokeRequest, type ResultEnvelope, type SupportState, type VerificationPlan } from '@owngate/core';
 import { defaultInput } from '@owngate/connector-runtime';
 import type { DbClient } from '@owngate/db';
+import type { ReadIdentity } from './completed-read.js';
 
 export interface VerificationResult {
   verified: boolean;
@@ -13,7 +14,8 @@ interface VerificationDeps {
   getCapability: (connectionId: string, capabilityId: string) => Capability | undefined;
   listCapabilities: (connectionId: string) => Capability[];
   getPlan: (connectionId: string) => { verification?: VerificationPlan; whoami?: string; browser: boolean };
-  invoke: (request: InvokeRequest, userId: string, verify?: boolean) => Promise<ResultEnvelope>;
+  invoke: (request: InvokeRequest, userId: string, verify?: boolean, identity?: ReadIdentity) => Promise<ResultEnvelope>;
+  deliveryFence?: (request: InvokeRequest, identity?: ReadIdentity) => () => void;
   notifyChanged?: () => Promise<void>;
 }
 
@@ -29,7 +31,7 @@ export class ConnectionVerifier {
   private readonly latestAuthSequences = new WeakMap<Connection, number>();
   constructor(private readonly deps: VerificationDeps) {}
 
-  async run(connectionId: string, capabilityId: string, input: unknown, userId: string): Promise<ResultEnvelope> {
+  async run(connectionId: string, capabilityId: string, input: unknown, userId: string, identity?: ReadIdentity): Promise<ResultEnvelope> {
     const connection = this.deps.getConnection(connectionId);
     const capability = this.deps.getCapability(connectionId, capabilityId);
     const source = { connection_id: connectionId, connection_label: connection?.label ?? connectionId, capability_id: capabilityId,
@@ -42,11 +44,31 @@ export class ConnectionVerifier {
     const values = defaultInput(input, capability.input);
     const invalid = validateCapabilityInput(capability, values);
     if (invalid) return fail(invalid, source);
-    return this.deps.invoke({ connection_id: connectionId, capability_id: capabilityId, input: values, no_cache: true }, userId, true);
+    return this.deps.invoke({ connection_id: connectionId, capability_id: capabilityId, input: values, no_cache: true }, userId, true, identity);
   }
 
   observe(result: ResultEnvelope, context: InvocationResultContext): Promise<SupportState | undefined> {
     return this.enqueue(context.connection.id, () => this.record(result, context));
+  }
+
+  observeDurable(connectionId: string, capabilityId: string, state: SupportState): Promise<void> {
+    const connection = this.deps.getConnection(connectionId);
+    if (!connection) return Promise.resolve();
+    const revision = connection.updated_at;
+    return this.enqueue(connectionId, async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const current = this.deps.getConnection(connectionId);
+        if (!current || current !== connection || current.updated_at !== revision || current.paused) return;
+        const capability = this.deps.getCapability(connectionId, capabilityId);
+        if (capability?.execution?.mode !== 'durable') return;
+        const existing = current.capability_states[capabilityId] ?? capability.support;
+        if (['disabled', 'unsupported'].includes(existing.status)) return;
+        const before = current.capability_states;
+        const now = new Date().toISOString();
+        const accepted = await this.persist(current, revision, { ...before, [capabilityId]: { ...state, probed_at: now } }, now, false, capabilityId);
+        if (accepted || current.capability_states === before) return;
+      }
+    });
   }
 
   private enqueue<T>(id: string, run: () => Promise<T>): Promise<T> {
@@ -165,18 +187,28 @@ export class ConnectionVerifier {
     return capabilityId ? states[capabilityId] : undefined;
   }
 
-  async verify(connectionId: string, userId: string, selected?: { capability_id: string; input?: unknown }): Promise<VerificationResult> {
+  async verify(connectionId: string, userId: string, selected?: { capability_id: string; input?: unknown }, identity?: ReadIdentity): Promise<VerificationResult> {
     const plan = this.deps.getPlan(connectionId);
     const candidates = selected ? [selected.capability_id] : plan.verification ? plan.verification.capabilities
       : plan.browser ? (plan.whoami ? [plan.whoami] : []) : this.deps.listCapabilities(connectionId).filter(cap => cap.kind === 'query' && cap.effect === 'read' && !validateCapabilityInput(cap, defaultInput({}, cap.input))).map(cap => cap.id);
     const results: Record<string, ResultEnvelope> = {};
+    const fences = new Map<string, () => void>();
     for (const id of candidates) {
       const connection = this.deps.getConnection(connectionId);
       const capability = this.deps.getCapability(connectionId, id);
       if (!capability || capability.kind !== 'query' || capability.effect !== 'read') continue;
       const support = connection?.capability_states[id] ?? capability.support;
       if (['disabled', 'unsupported'].includes(support.status)) continue;
-      results[id] = await this.run(connectionId, id, selected?.input ?? {}, userId);
+      const fence = this.deps.deliveryFence?.({ connection_id: connectionId, capability_id: id, input: selected?.input ?? {} }, identity);
+      results[id] = await this.run(connectionId, id, selected?.input ?? {}, userId, identity);
+      if (fence) fences.set(id, fence);
+    }
+    // No await may separate these checks from delivery of the held batch.
+    for (const [id, fence] of fences) {
+      try { fence(); }
+      catch {
+        results[id] = fail(err('PERMISSION_DENIED', 'Read policy changed during verification; retry with current permissions'), results[id]!.source);
+      }
     }
     return { verified: Object.keys(results).length > 0 && Object.values(results).every(result => result.outcome !== 'error'),
       capability_states: this.deps.getConnection(connectionId)?.capability_states ?? {}, results };

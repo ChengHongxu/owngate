@@ -1,0 +1,61 @@
+{
+  "apiVersion": "owngate.plugin/v1",
+  "id": "owngate/zhihu",
+  "name": "知乎",
+  "version": "1.0.0",
+  "publisher": "owngate",
+  "summary": "通过受管浏览器只读截获知乎个人资料与关注/推荐信息流",
+  "engines": {
+    "owngate": ">=0.1.5",
+    "sdk": ">=0.1.5"
+  },
+  "connectors": [
+    {
+      "id": "zhihu",
+      "manifest": "manifest.yaml",
+      "runtime": {
+        "name": "browser",
+        "entrypoint": "dist/adapter.mjs",
+        "browser": {
+          "account.profile": {
+            "origins": [
+              "https://www.zhihu.com"
+            ],
+            "selectors": [],
+            "target": "https://www.zhihu.com/",
+            "intercept": {
+              "url_patterns": [
+                "https://www.zhihu.com/api/v4/me"
+              ],
+              "max_responses": 4,
+              "max_scrolls": 0,
+              "scroll_wait_ms": 1500
+            }
+          },
+          "feed.list": {
+            "origins": [
+              "https://www.zhihu.com"
+            ],
+            "selectors": [],
+            "target": "https://www.zhihu.com/",
+            "navigations": [
+              "https://www.zhihu.com/",
+              "https://www.zhihu.com/follow"
+            ],
+            "intercept": {
+              "url_patterns": [
+                "https://www.zhihu.com/api/v3/feed/topstory/recommend",
+                "https://www.zhihu.com/api/v3/feed/following",
+                "https://www.zhihu.com/api/v3/moments",
+                "https://www.zhihu.com/api/v4/moments"
+              ],
+              "max_responses": 12,
+              "max_scrolls": 6,
+              "scroll_wait_ms": 1500
+            }
+          }
+        }
+      }
+    }
+  ]
+}

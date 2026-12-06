@@ -3,10 +3,18 @@ node_modules
 **/node_modules
 dist
 **/dist
+# Shipped connector packages include their executable runtime artifacts.
+!connectors/*/dist
+!connectors/*/dist/**
+!apps/server/test/fixtures/connectors/*/dist
+!apps/server/test/fixtures/connectors/*/dist/**
 dist-test
 **/dist-test
 .git
 /out
+docs/plans
+docs/reviews
+cmd/owngated/owngated
 .env*
 **/.env*
 !deploy/.env.example
